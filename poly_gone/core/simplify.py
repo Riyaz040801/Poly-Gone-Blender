@@ -170,9 +170,14 @@ def _run_fast_simplification(
         points = np.array([v.co[:] for v in work_bm.verts], dtype=np.float64)
         tris = np.array([[v.index for v in f.verts] for f in work_bm.faces], dtype=np.int32)
 
+        # Normalize to unit bounding-box scale so QEM quadric tolerances behave uniformly
+        # across micro-scale (1e-10) and macro-scale meshes.
+        inv_diag = (1.0 / diag) if diag > 0.0 else 1.0
+        scaled_points = points * inv_diag if diag > 0.0 else points
+
         try:
             out_points, out_tris = fast_simp.simplify(
-                points,
+                scaled_points,
                 tris,
                 target_count=int(target_tris),
                 agg=float(agg),
@@ -180,6 +185,9 @@ def _run_fast_simplification(
             )
         except Exception:
             return False
+
+        if diag > 0.0:
+            out_points = out_points * diag
 
         n_out_verts = len(out_points)
         if n_out_verts == 0 or len(out_tris) == 0:
@@ -201,6 +209,17 @@ def _run_fast_simplification(
             bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=weld_dist)
 
         _cleanup_degenerate_faces(bm, area_eps=area_eps, dist_eps=weld_dist)
+        if not bm.faces and len(work_bm.faces) > 0:
+            bm.clear()
+            work_bm.verts.ensure_lookup_table()
+            work_bm.verts.index_update()
+            w_verts = [bm.verts.new(v.co) for v in work_bm.verts]
+            for f in work_bm.faces:
+                try:
+                    bm.faces.new([w_verts[v.index] for v in f.verts])
+                except ValueError:
+                    pass
+            return False
         transfer_material_indices(work_bm, bm)
 
         if bm.faces:
@@ -217,6 +236,8 @@ def _run_blender_decimate_fallback(bm: bmesh.types.BMesh, target_tris: int, lock
     diag = bmesh_bbox_diag(bm)
     weld_dist = weld_distance_epsilon(diag)
     area_eps = face_area_epsilon(diag)
+    # Normalize extreme scales so Blender's C++ DECIMATE modifier epsilons never wipe micro meshes.
+    scale_to_unit = (1.0 / diag) if (diag > 0.0 and (diag < 1e-3 or diag > 1e4)) else 1.0
 
     # DECIMATE modifier requires > 3 input faces.
     for _ in range(3):
@@ -227,7 +248,15 @@ def _run_blender_decimate_fallback(bm: bmesh.types.BMesh, target_tris: int, lock
         tmp_mesh = bpy.data.meshes.new("_PolyGone_Decimate_Tmp")
         tmp_obj = bpy.data.objects.new("_PolyGone_Decimate_Tmp", tmp_mesh)
         try:
+            if scale_to_unit != 1.0:
+                for v in bm.verts:
+                    v.co *= scale_to_unit
             bm.to_mesh(tmp_mesh)
+            if scale_to_unit != 1.0:
+                inv_scale = 1.0 / scale_to_unit
+                for v in bm.verts:
+                    v.co *= inv_scale
+
             bpy.context.scene.collection.objects.link(tmp_obj)
             mod = tmp_obj.modifiers.new(name="PG_Decimate", type="DECIMATE")
             mod.decimate_type = "COLLAPSE"
@@ -239,8 +268,15 @@ def _run_blender_decimate_fallback(bm: bmesh.types.BMesh, target_tris: int, lock
             eval_obj = tmp_obj.evaluated_get(depsgraph)
             eval_mesh = eval_obj.to_mesh()
             try:
-                bm.clear()
-                bm.from_mesh(eval_mesh)
+                if len(eval_mesh.polygons) > 0:
+                    bm.clear()
+                    bm.from_mesh(eval_mesh)
+                    if scale_to_unit != 1.0:
+                        inv_scale = 1.0 / scale_to_unit
+                        for v in bm.verts:
+                            v.co *= inv_scale
+                else:
+                    break
             finally:
                 eval_obj.to_mesh_clear()
         finally:

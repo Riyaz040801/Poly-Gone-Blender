@@ -1,23 +1,32 @@
 param(
-    [switch]$BuildExtension
+    [string[]]$BlenderExe = @(
+        "C:\Program Files\Blender Foundation\Blender 4.5\blender.exe",
+        "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"
+    ),
+    [switch]$BuildExtension,
+    [switch]$VerifyInstall
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $TestScript = Join-Path $RepoRoot "poly_gone\tests\run_tests.py"
 
-$Blenders = @(
-    "C:\Program Files\Blender Foundation\Blender 4.5\blender.exe",
-    "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"
-)
-
-foreach ($exe in $Blenders) {
+$ValidBlenders = @()
+foreach ($exe in $BlenderExe) {
     if (-not (Test-Path $exe)) {
         Write-Warning "Skipping missing Blender executable: $exe"
         continue
     }
+    $ValidBlenders += $exe
+}
+
+if ($ValidBlenders.Count -eq 0) {
+    throw "No valid Blender executable found in: $($BlenderExe -join ', ')"
+}
+
+foreach ($exe in $ValidBlenders) {
     Write-Host "=== Running Poly Gone tests on $exe ===" -ForegroundColor Cyan
-    & $exe --factory-startup -b --python $TestScript
+    & $exe --factory-startup -b --python-exit-code 1 --python $TestScript
     if ($LASTEXITCODE -ne 0) {
         throw "Tests failed on $exe with exit code $LASTEXITCODE"
     }
@@ -27,6 +36,7 @@ if ($BuildExtension) {
     $OutDir = Join-Path $RepoRoot "dist"
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
+    $BuildExe = $ValidBlenders[0]
     $StageDir = Join-Path $env:TEMP ("poly_gone_stage_" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
     try {
@@ -34,7 +44,8 @@ if ($BuildExtension) {
         Remove-Item -Path (Join-Path $StageDir "tests") -Recurse -Force -ErrorAction SilentlyContinue
         Get-ChildItem -Path $StageDir -Directory -Recurse -Filter "__pycache__" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
-        & "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --factory-startup --command extension build `
+        Write-Host "=== Building extension with $BuildExe ===" -ForegroundColor Cyan
+        & $BuildExe --factory-startup --command extension build `
             --source-dir $StageDir `
             --output-dir $OutDir
         if ($LASTEXITCODE -ne 0) {
@@ -45,4 +56,44 @@ if ($BuildExtension) {
             Remove-Item -Path $StageDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+
+    if ($VerifyInstall) {
+        $LatestZip = Get-ChildItem -Path $OutDir -Filter "poly_gone-*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($null -eq $LatestZip) {
+            throw "Built extension archive not found in $OutDir"
+        }
+        $ZipPath = $LatestZip.FullName
+
+        $VerifyExpr = "import bpy, manifold3d, fast_simplification, bl_ext.user_default.poly_gone as pg; assert bpy.context.active_object is not None and bpy.context.active_object.type == 'MESH'; res = bpy.ops.poly_gone.optimize_budget(); assert res == {'FINISHED'}, res; assert bpy.context.scene.poly_gone_opt.has_result; print('Verified:', pg.__name__, manifold3d.__file__, fast_simplification.__file__, res)"
+
+        foreach ($exe in $ValidBlenders) {
+            Write-Host "=== Verifying extension install on $exe ===" -ForegroundColor Cyan
+            $ProfileDir = Join-Path $env:TEMP ("poly_gone_verify_" + [guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
+            $PrevUserResources = $env:BLENDER_USER_RESOURCES
+            $env:BLENDER_USER_RESOURCES = $ProfileDir
+            try {
+                & $exe --factory-startup --command extension install-file -r user_default -e $ZipPath
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Extension install failed on $exe with exit code $LASTEXITCODE"
+                }
+
+                & $exe -b --python-exit-code 1 --python-expr $VerifyExpr
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Extension verification failed on $exe with exit code $LASTEXITCODE"
+                }
+            } finally {
+                if ($null -eq $PrevUserResources) {
+                    Remove-Item Env:BLENDER_USER_RESOURCES -ErrorAction SilentlyContinue
+                } else {
+                    $env:BLENDER_USER_RESOURCES = $PrevUserResources
+                }
+                if (Test-Path $ProfileDir) {
+                    Remove-Item -Path $ProfileDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+} elseif ($VerifyInstall) {
+    Write-Warning "-VerifyInstall is only run alongside -BuildExtension; skipping install verification."
 }

@@ -185,8 +185,20 @@ class POLYGONE_OT_cull_occluded(Operator):
         return {"FINISHED"}
 
 
+def _get_quadwild_executable(context: bpy.types.Context) -> str:
+    """Safely read the optional QuadWild CLI path from AddonPreferences."""
+    addon_key = (__package__ or "poly_gone.ui").rsplit(".", 1)[0]
+    prefs_map = getattr(context, "preferences", None)
+    if prefs_map is None:
+        return ""
+    addon_entry = prefs_map.addons.get(addon_key)
+    if addon_entry is None or addon_entry.preferences is None:
+        return ""
+    return str(getattr(addon_entry.preferences, "quadwild_executable", "") or "")
+
+
 class POLYGONE_OT_optimize_budget(Operator):
-    """Run full Phase 2 optimization (repair, internal cull, coplanar dissolve, and exact triangle budget)"""
+    """Run full optimization pipeline (repair, internal cull, classification, remeshing, and budget)"""
 
     bl_idname = "poly_gone.optimize_budget"
     bl_label = "Optimize Mesh"
@@ -213,6 +225,11 @@ class POLYGONE_OT_optimize_budget(Operator):
             lock_features=settings.lock_features,
             aggressiveness=settings.aggressiveness,
             keep_backup=settings.keep_backup,
+            engine_mode=settings.engine_mode,
+            symmetry_x=settings.symmetry_x,
+            symmetry_y=settings.symmetry_y,
+            symmetry_z=settings.symmetry_z,
+            quadwild_executable=_get_quadwild_executable(context),
         )
         report = run_optimize_pipeline(context, obj, cfg)
 
@@ -227,10 +244,14 @@ class POLYGONE_OT_optimize_budget(Operator):
         opt_state.budget_met = report.budget.budget_met
         opt_state.mean_error_pct = report.budget.deviation.mean_error_pct
         opt_state.max_error_pct = report.budget.deviation.max_error_pct
+        opt_state.engine_used = report.engine_used
+        opt_state.backend_used = report.backend_used
 
         self.report(
             {"INFO"},
-            f"Poly Gone Optimized ({report.object_name}): {report.initial_tris:,} -> {report.final_tris:,} tris | "
+            f"Poly Gone Optimized ({report.object_name}, {report.engine_used}): "
+            f"{report.initial_tris:,} -> {report.final_tris:,} tris | "
+            f"Quads: {report.quad_ratio * 100.0:.1f}% | "
             f"Culled: {opt_state.culled_faces} faces | Max Drift: {opt_state.max_error_pct:.2f}%",
         )
         return {"FINISHED"}

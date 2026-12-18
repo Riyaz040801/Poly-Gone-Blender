@@ -170,14 +170,14 @@ def _try_manifold_union_or_clean(bm: bmesh.types.BMesh, force_watertight: bool) 
 def repair_bmesh(bm: bmesh.types.BMesh, config: RepairConfig | None = None) -> RepairReport:
     """Repair a BMesh in place: purge debris/degenerates, weld, fix normals, and union solids."""
     cfg = config or RepairConfig()
-    with recentered_bmesh(bm):
+    with recentered_bmesh(bm) as (_, scale):
         bm.verts.ensure_lookup_table()
         bm.edges.ensure_lookup_table()
         bm.faces.ensure_lookup_table()
 
         diag = bmesh_bbox_diag(bm)
         area_eps = face_area_epsilon(diag)
-        weld_dist = cfg.weld_distance if cfg.weld_distance > 0.0 else weld_distance_epsilon(diag)
+        weld_dist = (cfg.weld_distance * scale) if cfg.weld_distance > 0.0 else weld_distance_epsilon(diag)
 
         # 1. Remove zero-area / degenerate faces and loose wire edges/verts.
         degen = [f for f in bm.faces if len(f.verts) < 3 or f.calc_area() <= area_eps]

@@ -56,6 +56,8 @@ class PolyGoneOptimizeResult(PropertyGroup):
     budget_met: BoolProperty(default=False)
     mean_error_pct: FloatProperty(default=0.0, min=0.0)
     max_error_pct: FloatProperty(default=0.0, min=0.0)
+    engine_used: StringProperty(default="")
+    backend_used: StringProperty(default="")
 
 
 _PRESET_DEFAULTS: dict[str, dict[str, object]] = {

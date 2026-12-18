@@ -56,37 +56,50 @@ def bmesh_bbox_diag(bm: bmesh.types.BMesh) -> float:
 
 
 @contextmanager
-def recentered_bmesh(bm: bmesh.types.BMesh) -> Iterator[Vector]:
-    """Temporarily shift ``bm`` to the origin when far away to avoid float32 ULP loss."""
+def recentered_bmesh(bm: bmesh.types.BMesh) -> Iterator[tuple[Vector, float]]:
+    """Temporarily shift/scale ``bm`` into a unit box at the origin to prevent float32 loss."""
     min_co, max_co, diag = bmesh_bbox_bounds(bm)
-    if not bm.verts or diag <= 1e-12:
-        yield Vector((0.0, 0.0, 0.0))
+    if not bm.verts or diag <= 1e-24:
+        yield (Vector((0.0, 0.0, 0.0)), 1.0)
         return
 
-    center = (min_co + max_co) * 0.5
-    if center.length <= max(10.0, diag * 10.0):
-        yield Vector((0.0, 0.0, 0.0))
+    raw_center = (min_co + max_co) * 0.5
+    needs_shift = raw_center.length > max(10.0, diag * 10.0)
+    needs_scale = diag < 1e-4 or diag > 1e4
+
+    if not needs_shift and not needs_scale:
+        yield (Vector((0.0, 0.0, 0.0)), 1.0)
         return
+
+    shift = raw_center if needs_shift else Vector((0.0, 0.0, 0.0))
+    scale = (1.0 / diag) if needs_scale else 1.0
 
     for v in bm.verts:
-        v.co -= center
+        if needs_shift:
+            v.co -= shift
+        if needs_scale:
+            v.co *= scale
     bm.normal_update()
     try:
-        yield center
+        yield (shift, scale)
     finally:
+        inv_scale = (1.0 / scale) if needs_scale else 1.0
         for v in bm.verts:
-            v.co += center
+            if needs_scale:
+                v.co *= inv_scale
+            if needs_shift:
+                v.co += shift
         bm.normal_update()
 
 
 def face_area_epsilon(diag: float) -> float:
     """Return a scale-relative minimum non-degenerate face area threshold."""
-    return max(1e-18, (diag * diag) * 1e-12)
+    return max(1e-28, (diag * diag) * 1e-12)
 
 
 def weld_distance_epsilon(diag: float) -> float:
     """Return a scale-relative vertex welding tolerance."""
-    return max(1e-9, diag * 1e-5)
+    return max(1e-15, diag * 1e-5)
 
 
 def collect_face_islands(bm: bmesh.types.BMesh) -> list[list[bmesh.types.BMFace]]:

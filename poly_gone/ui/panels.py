@@ -65,8 +65,7 @@ class POLYGONE_PT_main(Panel):
             opt_box.prop(settings, "force_watertight")
             opt_box.prop(settings, "cull_internals")
             p3_box = opt_box.box()
-            p3_box.enabled = False
-            p3_box.label(text="Phase 3 (Upcoming): Engine & Symmetry")
+            p3_box.label(text="Engine & Symmetry", icon="MOD_MIRROR")
             p3_box.prop(settings, "engine_mode")
             sym_row = p3_box.row(align=True)
             sym_row.label(text="Symmetry:")
@@ -95,7 +94,20 @@ class POLYGONE_PT_main(Panel):
                 res_label = f"[{opt.object_name}] " + res_label
             res_row.label(text=res_label, icon="CHECKMARK" if opt.budget_met else "ERROR")
 
+            active_sym = "".join(
+                axis
+                for axis, enabled in (
+                    ("X", settings.symmetry_x),
+                    ("Y", settings.symmetry_y),
+                    ("Z", settings.symmetry_z),
+                )
+                if enabled
+            ) or "Off"
             res_col = run_box.column(align=True)
+            engine_lbl = opt.engine_used or settings.engine_mode
+            if opt.backend_used:
+                engine_lbl = f"{engine_lbl} ({opt.backend_used})"
+            res_col.label(text=f"Engine: {engine_lbl} | Symmetry: {active_sym}")
             res_col.label(
                 text=(
                     f"Culled: {opt.culled_faces:,} faces ({opt.culled_islands} islands) | "

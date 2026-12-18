@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint:
+    name: Lint Python & Manifest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Check Python syntax
+        run: python3 -m compileall -q poly_gone
+
+      - name: Validate blender_manifest.toml
+        run: |
+          python3 - <<'EOF'
+          import tomllib
+          from pathlib import Path
+
+          manifest_path = Path("poly_gone/blender_manifest.toml")
+          with manifest_path.open("rb") as f:
+              data = tomllib.load(f)
+
+          required = (
+              "schema_version",
+              "id",
+              "version",
+              "name",
+              "tagline",
+              "maintainer",
+              "type",
+              "blender_version_min",
+              "license",
+              "platforms",
+              "wheels",
+          )
+          missing = [k for k in required if not data.get(k)]
+          assert not missing, f"Missing or empty manifest keys: {missing}"
+          assert data["id"] == "poly_gone", f"Unexpected extension id: {data['id']}"
+          assert data["type"] == "add-on", f"Unexpected extension type: {data['type']}"
+          assert isinstance(data["wheels"], list) and data["wheels"], "wheels must be a non-empty list"
+          print(f"Validated {manifest_path}: {data['id']} v{data['version']} (min Blender {data['blender_version_min']})")
+          EOF
+
+  blender-windows:
+    name: Blender ${{ matrix.blender.version }} (Windows)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        blender:
+          - version: "4.5.9"
+            url: "https://download.blender.org/release/Blender4.5/blender-4.5.9-windows-x64.zip"
+            py_tag: "311"
+          - version: "5.3.1"
+            url: "https://download.blender.org/release/Blender5.3/blender-5.3.1-windows-x64.zip"
+            py_tag: "313"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Blender ${{ matrix.blender.version }}
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\blender\${{ matrix.blender.version }}
+          key: blender-win-x64-${{ matrix.blender.version }}
+
+      - name: Download and extract Blender ${{ matrix.blender.version }}
+        shell: pwsh
+        run: |
+          $blenderDir = "${{ runner.temp }}\blender\${{ matrix.blender.version }}"
+          $blenderExe = Join-Path $blenderDir "blender.exe"
+          if (-not (Test-Path $blenderExe)) {
+            $zipPath = "${{ runner.temp }}\blender-${{ matrix.blender.version }}.zip"
+            $extractTmp = "${{ runner.temp }}\blender-extract-${{ matrix.blender.version }}"
+            Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+            Remove-Item $extractTmp -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "Downloading ${{ matrix.blender.url }}..."
+            Invoke-WebRequest -Uri "${{ matrix.blender.url }}" -OutFile $zipPath
+            Expand-Archive -Path $zipPath -DestinationPath $extractTmp -Force
+            $foundExe = Get-ChildItem -Path $extractTmp -Recurse -Filter "blender.exe" | Select-Object -First 1
+            if (-not $foundExe) {
+              throw "blender.exe not found in extracted archive"
+            }
+            if (Test-Path $blenderDir) {
+              Remove-Item $blenderDir -Recurse -Force
+            }
+            New-Item -ItemType Directory -Force -Path (Split-Path $blenderDir -Parent) | Out-Null
+            Move-Item -Path $foundExe.DirectoryName -Destination $blenderDir
+            Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+            Remove-Item $extractTmp -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if (-not (Test-Path $blenderExe)) {
+            throw "Blender executable missing at $blenderExe"
+          }
+          "BLENDER_EXE=$blenderExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Fetch and extract wheels
+        shell: pwsh
+        run: |
+          ./scripts/fetch_wheels.ps1 -ExtractDev
+          if (-not (Test-Path ".dev_site_py${{ matrix.blender.py_tag }}")) {
+            throw "Expected .dev_site_py${{ matrix.blender.py_tag }} directory after fetch_wheels.ps1"
+          }
+
+      - name: Run tests, build extension, and verify install
+        shell: pwsh
+        run: |
+          ./scripts/run_tests.ps1 -BlenderExe "$env:BLENDER_EXE" -BuildExtension -VerifyInstall
+
+      - name: Upload built extension artifact
+        if: ${{ matrix.blender.version == '5.3.1' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: poly_gone-extension-windows-x64
+          path: dist/poly_gone-*.zip
+          if-no-files-found: error

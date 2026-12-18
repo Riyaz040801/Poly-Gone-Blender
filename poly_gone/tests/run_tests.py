@@ -610,12 +610,435 @@ class TestPolyGonePhase2(unittest.TestCase):
             bm.free()
 
 
+class TestPolyGonePhase3(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.pkg = importlib.import_module("poly_gone")
+        cls.pkg.register()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.pkg.unregister()
+
+    def setUp(self) -> None:
+        _clear_scene()
+
+    @staticmethod
+    def _build_plate_with_circular_hole(
+        bm: bmesh.types.BMesh,
+        hole_segs: int = 16,
+        hole_radius: float = 0.5,
+    ) -> list[Vector]:
+        """Create a triangulated flat 8x8 plate with a 16-vert circular cutout hole."""
+        bmesh.ops.create_grid(bm, x_segments=8, y_segments=8, size=2.0)
+        bm.faces.ensure_lookup_table()
+        inner_faces = [
+            f
+            for f in bm.faces
+            if abs(f.calc_center_median().x) < 0.99 and abs(f.calc_center_median().y) < 0.99
+        ]
+        bmesh.ops.delete(bm, geom=inner_faces, context="FACES")
+
+        bm.verts.ensure_lookup_table()
+        sq_verts = [
+            v
+            for v in bm.verts
+            if v.is_boundary and abs(v.co.x) < 1.05 and abs(v.co.y) < 1.05
+        ]
+        sq_verts.sort(key=lambda v: math.atan2(v.co.y, v.co.x))
+
+        circle_verts = [
+            bm.verts.new(
+                (
+                    hole_radius * math.cos(math.atan2(v.co.y, v.co.x)),
+                    hole_radius * math.sin(math.atan2(v.co.y, v.co.x)),
+                    0.0,
+                )
+            )
+            for v in sq_verts
+        ]
+        n = len(sq_verts)
+        for i in range(n):
+            ni = (i + 1) % n
+            bm.faces.new((sq_verts[i], sq_verts[ni], circle_verts[ni], circle_verts[i]))
+        bmesh.ops.triangulate(bm, faces=bm.faces[:])
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        return [v.co.copy() for v in circle_verts]
+
+    def test_classify_bmesh_zones_and_mixed_islands(self) -> None:
+        from poly_gone.core.classify import classify_bmesh
+
+        # Empty mesh
+        bm_empty = bmesh.new()
+        try:
+            empty_cls = classify_bmesh(bm_empty)
+            self.assertEqual(empty_cls.hard_surface_faces, 0)
+            self.assertEqual(empty_cls.organic_faces, 0)
+            self.assertEqual(empty_cls.recommended_mode, "HYBRID_AUTO")
+        finally:
+            bm_empty.free()
+
+        # Box / planar grid -> HARD_SURFACE
+        bm_box = bmesh.new()
+        try:
+            bmesh.ops.create_cube(bm_box, size=2.0)
+            box_cls = classify_bmesh(bm_box)
+            self.assertEqual(box_cls.recommended_mode, "HARD_SURFACE")
+            self.assertEqual(box_cls.hard_surface_faces, 6)
+            self.assertEqual(box_cls.organic_faces, 0)
+            self.assertEqual(box_cls.island_zones, ["HARD_SURFACE"])
+        finally:
+            bm_box.free()
+
+        bm_grid = bmesh.new()
+        try:
+            bmesh.ops.create_grid(bm_grid, x_segments=6, y_segments=6, size=2.0)
+            grid_cls = classify_bmesh(bm_grid)
+            self.assertEqual(grid_cls.recommended_mode, "HARD_SURFACE")
+            self.assertEqual(grid_cls.island_zones, ["HARD_SURFACE"])
+        finally:
+            bm_grid.free()
+
+        # Smooth icosphere -> ORGANIC
+        bm_org = bmesh.new()
+        try:
+            bmesh.ops.create_icosphere(bm_org, subdivisions=3, radius=1.0)
+            org_cls = classify_bmesh(bm_org)
+            self.assertEqual(org_cls.recommended_mode, "ORGANIC")
+            self.assertEqual(org_cls.organic_faces, 320)
+            self.assertEqual(org_cls.hard_surface_faces, 0)
+            self.assertEqual(org_cls.island_zones, ["ORGANIC"])
+        finally:
+            bm_org.free()
+
+        # Mixed multi-island (cube + smooth icosphere) -> mixed classification
+        bm_mixed = bmesh.new()
+        try:
+            bmesh.ops.create_cube(
+                bm_mixed,
+                size=2.0,
+                matrix=Matrix.Translation((-4.0, 0.0, 0.0)),
+            )
+            bmesh.ops.create_icosphere(
+                bm_mixed,
+                subdivisions=3,
+                radius=1.0,
+                matrix=Matrix.Translation((4.0, 0.0, 0.0)),
+            )
+            mixed_cls = classify_bmesh(bm_mixed)
+            self.assertEqual(len(mixed_cls.island_zones), 2)
+            self.assertEqual(set(mixed_cls.island_zones), {"HARD_SURFACE", "ORGANIC"})
+            self.assertEqual(mixed_cls.hard_surface_faces, 6)
+            self.assertEqual(mixed_cls.organic_faces, 320)
+            self.assertEqual(mixed_cls.recommended_mode, "HYBRID_AUTO")
+        finally:
+            bm_mixed.free()
+
+    def test_remesh_hardsurface_preserves_circular_hole_and_joins_quads(self) -> None:
+        from poly_gone.core.remesh_hardsurface import HardSurfaceConfig, remesh_hardsurface_bmesh
+
+        bm = bmesh.new()
+        try:
+            hole_coords = self._build_plate_with_circular_hole(bm, hole_segs=16, hole_radius=0.5)
+            initial_tris = len(bm.faces)
+            self.assertGreater(initial_tris, 100)
+
+            report = remesh_hardsurface_bmesh(
+                bm,
+                HardSurfaceConfig(
+                    target_tris=80,
+                    strict_budget=True,
+                    lock_circular_holes=True,
+                    join_quads=True,
+                ),
+            )
+            self.assertGreaterEqual(report.circular_hole_loops_locked, 1)
+            self.assertGreater(report.coplanar_dissolved_edges, 20)
+            self.assertTrue(report.budget_met)
+            self.assertLessEqual(report.final_tris, 80)
+            self.assertGreater(report.quad_faces, 0)
+            self.assertGreaterEqual(report.quad_ratio, 0.5)
+            self.assertEqual(sum(1 for e in bm.edges if not e.is_manifold and not e.is_boundary), 0)
+
+            boundary_coords = [v.co for v in bm.verts if v.is_boundary]
+            for expected in hole_coords:
+                self.assertTrue(
+                    any((co - expected).length <= 1e-4 for co in boundary_coords),
+                    f"Circular hole vertex {expected} was not preserved",
+                )
+        finally:
+            bm.free()
+
+    def test_symmetry_bisect_mirror_and_weld(self) -> None:
+        from poly_gone.core.symmetry import SymmetryConfig, bisect_for_symmetry, mirror_and_weld_symmetry
+
+        # Single-axis X symmetry on closed icosphere
+        bm_x = bmesh.new()
+        try:
+            bmesh.ops.create_icosphere(bm_x, subdivisions=3, radius=1.5)
+            axes = bisect_for_symmetry(bm_x, SymmetryConfig(axis_x=True))
+            self.assertEqual(axes, ("X",))
+            self.assertTrue(all(v.co.x >= -1e-5 for v in bm_x.verts))
+
+            rep = mirror_and_weld_symmetry(bm_x, axes)
+            self.assertEqual(rep.axes_applied, ("X",))
+            self.assertEqual(sum(1 for e in bm_x.edges if not e.is_manifold), 0)
+            self.assertEqual(sum(1 for e in bm_x.edges if e.is_boundary), 0)
+
+            verts_coords = [v.co for v in bm_x.verts]
+            for co in verts_coords:
+                if abs(co.x) > 1e-3:
+                    mirrored = Vector((-co.x, co.y, co.z))
+                    self.assertTrue(
+                        any((other - mirrored).length <= 1e-3 for other in verts_coords),
+                        f"Missing X-mirror partner for {co}",
+                    )
+        finally:
+            bm_x.free()
+
+        # Dual-axis X+Y symmetry on open curved grid (verifies welded center seam edges)
+        bm_xy = bmesh.new()
+        try:
+            bmesh.ops.create_grid(bm_xy, x_segments=8, y_segments=8, size=2.0)
+            for v in bm_xy.verts:
+                v.co.z = 0.25 * (v.co.x * v.co.x + v.co.y * v.co.y)
+
+            axes_xy = bisect_for_symmetry(bm_xy, SymmetryConfig(axis_x=True, axis_y=True))
+            self.assertEqual(axes_xy, ("X", "Y"))
+            self.assertTrue(all(v.co.x >= -1e-5 and v.co.y >= -1e-5 for v in bm_xy.verts))
+
+            rep_xy = mirror_and_weld_symmetry(bm_xy, axes_xy)
+            self.assertEqual(rep_xy.axes_applied, ("X", "Y"))
+            self.assertEqual(
+                sum(
+                    1
+                    for e in bm_xy.edges
+                    if len(e.link_faces) > 2 or (len(e.link_faces) == 2 and not e.is_contiguous)
+                ),
+                0,
+            )
+
+            # Centerline edges along X=0 and Y=0 must be manifold (2 linked faces), not split seams.
+            seam_edges_x = [
+                e
+                for e in bm_xy.edges
+                if abs(e.verts[0].co.x) <= 1e-4 and abs(e.verts[1].co.x) <= 1e-4
+            ]
+            seam_edges_y = [
+                e
+                for e in bm_xy.edges
+                if abs(e.verts[0].co.y) <= 1e-4 and abs(e.verts[1].co.y) <= 1e-4
+            ]
+            self.assertGreater(len(seam_edges_x), 0)
+            self.assertGreater(len(seam_edges_y), 0)
+            self.assertTrue(all(len(e.link_faces) == 2 for e in seam_edges_x + seam_edges_y))
+        finally:
+            bm_xy.free()
+
+    def test_solve_organic_quads_and_remesh_organic_with_quadwild_fallback(self) -> None:
+        from poly_gone.core.remesh_organic import OrganicRemeshConfig, remesh_organic_bmesh
+        from poly_gone.core.symmetry import SymmetryConfig
+        from poly_gone.pipeline.solver_backends import OrganicSolverConfig, solve_organic_quads
+
+        invalid_qw = "C:/nonexistent_poly_gone_dir/quadwild_missing.exe"
+
+        # 1. solve_organic_quads on dense sphere with invalid QuadWild path -> falls back to QUADRIFLOW
+        bm_sphere = bmesh.new()
+        try:
+            bmesh.ops.create_icosphere(bm_sphere, subdivisions=4, radius=1.5)
+            solver_res = solve_organic_quads(
+                bm_sphere,
+                OrganicSolverConfig(
+                    target_faces=240,
+                    preserve_sharp=True,
+                    preserve_boundary=True,
+                    quadwild_executable=invalid_qw,
+                ),
+            )
+            self.assertTrue(solver_res.success)
+            self.assertEqual(solver_res.backend_used, "QUADRIFLOW")
+            self.assertIn("not found", solver_res.fallback_reason.lower())
+            self.assertGreater(solver_res.final_faces, 0)
+            quad_ratio = sum(1 for f in bm_sphere.faces if len(f.verts) == 4) / len(bm_sphere.faces)
+            self.assertGreaterEqual(quad_ratio, 0.85)
+        finally:
+            bm_sphere.free()
+
+        # 2. remesh_organic_bmesh on dense torus with X symmetry + invalid QuadWild path
+        bpy.ops.mesh.primitive_torus_add(
+            major_radius=1.5,
+            minor_radius=0.5,
+            major_segments=48,
+            minor_segments=24,
+        )
+        torus_obj = bpy.context.active_object
+        bm_torus = bmesh.new()
+        try:
+            bm_torus.from_mesh(torus_obj.data)
+            report = remesh_organic_bmesh(
+                bm_torus,
+                OrganicRemeshConfig(
+                    target_tris=600,
+                    symmetry=SymmetryConfig(axis_x=True),
+                    quadwild_executable=invalid_qw,
+                ),
+            )
+            self.assertEqual(report.backend_used, "QUADRIFLOW")
+            self.assertEqual(report.symmetry_axes, ("X",))
+            self.assertGreaterEqual(report.quad_ratio, 0.85)
+            self.assertLess(report.deviation.max_error_pct, 10.0)
+            self.assertEqual(sum(1 for e in bm_torus.edges if not e.is_manifold), 0)
+        finally:
+            bm_torus.free()
+
+    def test_pipeline_and_operator_all_modes_and_symmetry(self) -> None:
+        from poly_gone.pipeline.runner import OptimizePipelineConfig, run_optimize_pipeline
+
+        # 1. HARD_SURFACE pipeline with X symmetry
+        def build_subdiv_box(bm: bmesh.types.BMesh) -> None:
+            bmesh.ops.create_cube(bm, size=2.0)
+            bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=4, use_grid_fill=True)
+
+        hs_obj = _create_bmesh_object("Phase3HS", build_subdiv_box)
+        hs_rep = run_optimize_pipeline(
+            bpy.context,
+            hs_obj,
+            OptimizePipelineConfig(
+                target_tris=120,
+                strict_budget=True,
+                engine_mode="HARD_SURFACE",
+                symmetry_x=True,
+                keep_backup=True,
+            ),
+        )
+        self.assertEqual(hs_rep.engine_used, "HARD_SURFACE")
+        self.assertEqual(hs_rep.backend_used, "HARD_SURFACE")
+        self.assertEqual(hs_rep.symmetry_axes, ("X",))
+        self.assertTrue(hs_rep.budget.budget_met)
+        self.assertLessEqual(hs_rep.final_tris, 120)
+        self.assertGreaterEqual(hs_rep.quad_ratio, 0.5)
+
+        # 2. ORGANIC pipeline with X+Y symmetry + invalid QuadWild fallback
+        org_obj = _create_bmesh_object(
+            "Phase3Org",
+            lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=4, radius=1.5),
+        )
+        org_rep = run_optimize_pipeline(
+            bpy.context,
+            org_obj,
+            OptimizePipelineConfig(
+                target_tris=300,
+                strict_budget=True,
+                engine_mode="ORGANIC",
+                symmetry_x=True,
+                symmetry_y=True,
+                quadwild_executable="C:/nonexistent/quadwild.exe",
+                keep_backup=True,
+            ),
+        )
+        self.assertEqual(org_rep.engine_used, "ORGANIC")
+        self.assertEqual(org_rep.backend_used, "QUADRIFLOW")
+        self.assertEqual(org_rep.symmetry_axes, ("X", "Y"))
+        self.assertTrue(org_rep.budget.budget_met)
+        self.assertLessEqual(org_rep.final_tris, 300)
+        self.assertGreaterEqual(org_rep.quad_ratio, 0.85)
+
+        # 3. HYBRID_AUTO pipeline on mixed multi-island mesh (subdivided cube + icosphere)
+        def build_mixed_islands(bm: bmesh.types.BMesh) -> None:
+            ret = bmesh.ops.create_cube(bm, size=2.0, matrix=Matrix.Translation((-4.0, 0.0, 0.0)))
+            cube_verts = set(ret["verts"])
+            cube_edges = [e for e in bm.edges if e.verts[0] in cube_verts and e.verts[1] in cube_verts]
+            bmesh.ops.subdivide_edges(bm, edges=cube_edges, cuts=2, use_grid_fill=True)
+            bmesh.ops.create_icosphere(
+                bm,
+                subdivisions=3,
+                radius=1.2,
+                matrix=Matrix.Translation((4.0, 0.0, 0.0)),
+            )
+
+        hyb_obj = _create_bmesh_object("Phase3Hybrid", build_mixed_islands)
+        hyb_rep = run_optimize_pipeline(
+            bpy.context,
+            hyb_obj,
+            OptimizePipelineConfig(
+                target_tris=320,
+                strict_budget=True,
+                engine_mode="HYBRID_AUTO",
+                keep_backup=True,
+            ),
+        )
+        self.assertEqual(hyb_rep.engine_used, "HYBRID_AUTO")
+        self.assertIsNotNone(hyb_rep.classification)
+        self.assertIn("HARD_SURFACE", hyb_rep.backend_used)
+        self.assertIn("QUADRIFLOW", hyb_rep.backend_used)
+        self.assertTrue(hyb_rep.budget.budget_met)
+        self.assertLessEqual(hyb_rep.final_tris, 320)
+
+        # 4. bpy.ops.poly_gone.optimize_budget() across all 3 engine_mode settings + symmetry flags
+        op_obj = _create_bmesh_object(
+            "Phase3OpTarget",
+            lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=4, radius=1.5),
+        )
+        bpy.context.view_layer.objects.active = op_obj
+        settings = bpy.context.scene.poly_gone
+        settings.target_tris = 240
+        settings.strict_budget = True
+        settings.cull_internals = True
+        settings.heal_non_manifold = True
+        settings.keep_backup = True
+
+        for mode, sym_x, sym_y in (
+            ("HARD_SURFACE", True, False),
+            ("ORGANIC", True, True),
+            ("HYBRID_AUTO", False, False),
+        ):
+            settings.engine_mode = mode
+            settings.symmetry_x = sym_x
+            settings.symmetry_y = sym_y
+            settings.symmetry_z = False
+
+            self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
+            opt = bpy.context.scene.poly_gone_opt
+            self.assertTrue(opt.has_result)
+            self.assertTrue(bool(opt.engine_used))
+            self.assertTrue(opt.budget_met)
+            self.assertLessEqual(opt.final_tris, 240)
+            self.assertEqual(bpy.ops.poly_gone.restore_backup(), {"FINISHED"})
+
+    def test_organic_flat_open_planes_and_ultra_tiny_hardsurface(self) -> None:
+        from poly_gone.core.remesh_hardsurface import HardSurfaceConfig, remesh_hardsurface_bmesh
+        from poly_gone.core.remesh_organic import OrganicRemeshConfig, remesh_organic_bmesh
+
+        # Flat open grids at low target_tris must never be wiped to 0 faces by QuadriFlow bounds explosion.
+        for segs in (1, 4):
+            bm_plane = bmesh.new()
+            try:
+                bmesh.ops.create_grid(bm_plane, x_segments=segs, y_segments=segs, size=2.0)
+                rep = remesh_organic_bmesh(bm_plane, OrganicRemeshConfig(target_tris=20))
+                self.assertGreater(rep.final_tris, 0)
+                self.assertGreater(len(bm_plane.faces), 0)
+            finally:
+                bm_plane.free()
+
+        # Ultra-tiny hard-surface cube (size=1e-10) must not vanish under epsilon floors.
+        bm_tiny = bmesh.new()
+        try:
+            bmesh.ops.create_cube(bm_tiny, size=1e-10)
+            bmesh.ops.subdivide_edges(bm_tiny, edges=bm_tiny.edges[:], cuts=1, use_grid_fill=True)
+            hs_rep = remesh_hardsurface_bmesh(bm_tiny, HardSurfaceConfig(target_tris=24))
+            self.assertGreater(hs_rep.final_tris, 0)
+            self.assertGreater(len(bm_tiny.faces), 0)
+        finally:
+            bm_tiny.free()
+
+
 def main() -> None:
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite(
         [
             loader.loadTestsFromTestCase(TestPolyGonePhase1),
             loader.loadTestsFromTestCase(TestPolyGonePhase2),
+            loader.loadTestsFromTestCase(TestPolyGonePhase3),
         ]
     )
     result = unittest.TextTestRunner(verbosity=2).run(suite)
