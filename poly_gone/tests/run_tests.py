@@ -19,6 +19,9 @@ if str(REPO_ROOT) not in sys.path:
 
 
 def _clear_scene() -> None:
+    from poly_gone.ui.overlay import OverlayManager
+
+    OverlayManager.disable()
     if bpy.context.object is not None and bpy.context.object.mode != "OBJECT":
         if bpy.ops.object.mode_set.poll():
             bpy.ops.object.mode_set(mode="OBJECT")
@@ -30,8 +33,10 @@ def _clear_scene() -> None:
         bpy.data.collections.remove(col)
     for mat in list(bpy.data.materials):
         bpy.data.materials.remove(mat)
+    bpy.context.scene.poly_gone.show_overlay = False
     bpy.context.scene.poly_gone_audit.has_result = False
     bpy.context.scene.poly_gone_opt.has_result = False
+    bpy.context.scene.poly_gone_batch.has_result = False
 
 
 def _create_bmesh_object(name: str, builder) -> bpy.types.Object:
@@ -1032,6 +1037,408 @@ class TestPolyGonePhase3(unittest.TestCase):
             bm_tiny.free()
 
 
+class TestPolyGonePhase4(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.pkg = importlib.import_module("poly_gone")
+        cls.pkg.register()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.pkg.unregister()
+
+    def setUp(self) -> None:
+        _clear_scene()
+
+    def tearDown(self) -> None:
+        from poly_gone.ui.overlay import OverlayManager
+
+        OverlayManager.disable()
+
+    def test_overlay_data_creases_defects_poles_heatmap_and_manager(self) -> None:
+        from poly_gone.pipeline.runner import backup_original_object
+        from poly_gone.ui.overlay import OverlayManager, build_overlay_data
+
+        # 1. Build mesh containing:
+        # - interior 6-valence pole (6-spoke fan surrounded by outer ring)
+        # - sharp >=35-deg creases (vertical fin / corner faces)
+        # - non-manifold >2-face fin edge
+        def build_overlay_features(bm: bmesh.types.BMesh) -> None:
+            center = bm.verts.new((0.0, 0.0, 0.0))
+            inner_ring = []
+            outer_ring = []
+            for i in range(6):
+                ang = (2.0 * math.pi * i) / 6.0
+                inner_ring.append(bm.verts.new((math.cos(ang), math.sin(ang), 0.0)))
+                outer_ring.append(bm.verts.new((2.0 * math.cos(ang), 2.0 * math.sin(ang), 0.0)))
+            for i in range(6):
+                ni = (i + 1) % 6
+                bm.faces.new((center, inner_ring[i], inner_ring[ni]))
+                bm.faces.new((inner_ring[i], outer_ring[i], outer_ring[ni], inner_ring[ni]))
+
+            # Sharp 90-deg crease flap off an outer boundary edge (opposite edge direction for manifold winding)
+            v_top0 = bm.verts.new((outer_ring[0].co.x, outer_ring[0].co.y, 1.0))
+            v_top1 = bm.verts.new((outer_ring[1].co.x, outer_ring[1].co.y, 1.0))
+            bm.faces.new((outer_ring[1], outer_ring[0], v_top0, v_top1))
+
+            # Non-manifold 3rd face attached to an interior ring edge (keeps center non-boundary)
+            fin_tip = bm.verts.new((1.0, 0.5, 1.0))
+            bm.faces.new((inner_ring[0], inner_ring[1], fin_tip))
+
+        feat_obj = _create_bmesh_object("OverlayFeatureMesh", build_overlay_features)
+        feat_obj.location = Vector((3.0, -2.0, 1.0))
+        bpy.context.view_layer.update()
+
+        data = build_overlay_data(feat_obj, crease_angle_rad=math.radians(35.0), heatmap_max_pct=2.0)
+        self.assertEqual(data.object_name, feat_obj.name)
+        self.assertFalse(data.has_backup_ref)
+        self.assertGreater(len(data.crease_lines), 0)
+        self.assertEqual(len(data.crease_lines) % 2, 0)
+        self.assertGreater(len(data.non_manifold_lines), 0)
+        self.assertEqual(len(data.non_manifold_lines) % 2, 0)
+        self.assertGreaterEqual(len(data.high_pole_points), 1)
+        # World-space transform applied to the 6-valence center vertex at local (0, 0, 0)
+        self.assertTrue(
+            any((Vector(pt) - feat_obj.location).length <= 1e-4 for pt in data.high_pole_points)
+        )
+
+        # 2. Backup deviation heatmap RGBA gradient (green -> yellow -> red, alpha=0.55)
+        heat_obj = _create_bmesh_object(
+            "OverlayHeatmapMesh",
+            lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=2, radius=1.0),
+        )
+        backup_original_object(bpy.context, heat_obj)
+
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(heat_obj.data)
+            bm.verts.ensure_lookup_table()
+            # Displace top vertex far enough (> 2% of diag=2.0 => >0.04) to hit red,
+            # while remaining vertices stay at 0% drift (green).
+            top_vert = max(bm.verts, key=lambda v: v.co.z)
+            top_vert.co.z += 0.20
+            bm.to_mesh(heat_obj.data)
+            heat_obj.data.update()
+        finally:
+            bm.free()
+
+        heat_data = build_overlay_data(heat_obj, crease_angle_rad=math.radians(35.0), heatmap_max_pct=2.0)
+        self.assertTrue(heat_data.has_backup_ref)
+        self.assertGreater(heat_data.max_drift_pct, 2.0)
+        self.assertGreater(len(heat_data.heatmap_tris), 0)
+        self.assertEqual(len(heat_data.heatmap_tris) % 3, 0)
+        self.assertEqual(len(heat_data.heatmap_colors), len(heat_data.heatmap_tris))
+        self.assertTrue(all(abs(c[3] - 0.55) <= 1e-5 for c in heat_data.heatmap_colors))
+        # Verify both low-drift green (0, 1, 0) and high-drift red (1, 0, 0) appear in heatmap colors
+        self.assertTrue(any(c[0] < 0.1 and c[1] > 0.9 for c in heat_data.heatmap_colors))
+        self.assertTrue(any(c[0] > 0.9 and c[1] < 0.1 for c in heat_data.heatmap_colors))
+
+        # 3. Background-safe OverlayManager enable / refresh / disable & toggle_overlay operator
+        bpy.context.view_layer.objects.active = heat_obj
+        enabled_data = OverlayManager.enable(bpy.context, heat_obj, heatmap_max_pct=2.0)
+        self.assertTrue(OverlayManager.is_enabled())
+        self.assertIsNotNone(enabled_data)
+        refreshed = OverlayManager.refresh(bpy.context, feat_obj, heatmap_max_pct=4.0)
+        self.assertIsNotNone(refreshed)
+        self.assertEqual(OverlayManager.get_cached_data().object_name, feat_obj.name)
+        OverlayManager.disable()
+        self.assertFalse(OverlayManager.is_enabled())
+        self.assertIsNone(OverlayManager.get_cached_data())
+
+        self.assertEqual(bpy.ops.poly_gone.toggle_overlay(), {"FINISHED"})
+        self.assertTrue(OverlayManager.is_enabled())
+        self.assertTrue(bpy.context.scene.poly_gone.show_overlay)
+        self.assertEqual(bpy.ops.poly_gone.toggle_overlay(), {"FINISHED"})
+        self.assertFalse(OverlayManager.is_enabled())
+        self.assertFalse(bpy.context.scene.poly_gone.show_overlay)
+
+    def test_presets_switching_and_json_roundtrip(self) -> None:
+        import tempfile
+
+        from poly_gone.pipeline.presets import (
+            PRESETS,
+            build_pipeline_config_from_settings,
+            export_settings_json,
+            import_settings_json,
+        )
+
+        settings = bpy.context.scene.poly_gone
+        for preset_id, profile in PRESETS.items():
+            settings.preset = preset_id
+            self.assertEqual(settings.engine_mode, profile.engine_mode)
+            self.assertEqual(settings.strict_budget, profile.strict_budget)
+            self.assertEqual(settings.cull_internals, profile.cull_internals)
+            self.assertEqual(settings.heal_non_manifold, profile.heal_non_manifold)
+            self.assertEqual(settings.force_watertight, profile.force_watertight)
+            self.assertEqual(settings.dissolve_coplanar, profile.dissolve_coplanar)
+            self.assertEqual(settings.lock_features, profile.lock_features)
+            self.assertAlmostEqual(settings.aggressiveness, profile.aggressiveness, places=4)
+
+            cfg = build_pipeline_config_from_settings(settings)
+            self.assertEqual(cfg.engine_mode, profile.engine_mode)
+            self.assertEqual(cfg.force_watertight, profile.force_watertight)
+
+        # Configure custom values, export JSON, mutate settings, and verify round-trip import
+        settings.preset = "GAME_ASSET"
+        settings.engine_mode = "HARD_SURFACE"
+        settings.target_tris = 1450
+        settings.strict_budget = False
+        settings.crease_angle = math.radians(47.5)
+        settings.aggressiveness = 8.25
+        settings.symmetry_x = True
+        settings.symmetry_y = False
+        settings.symmetry_z = True
+        settings.keep_backup = False
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            json_path = Path(tmpdir) / "custom_preset.json"
+            export_settings_json(settings, json_path)
+            self.assertTrue(json_path.is_file())
+
+            settings.preset = "SUBD_READY"
+            settings.target_tris = 500
+            settings.strict_budget = True
+            settings.symmetry_x = False
+            settings.symmetry_z = False
+            settings.keep_backup = True
+
+            import_settings_json(settings, json_path)
+            self.assertEqual(settings.preset, "GAME_ASSET")
+            self.assertEqual(settings.engine_mode, "HARD_SURFACE")
+            self.assertEqual(settings.target_tris, 1450)
+            self.assertFalse(settings.strict_budget)
+            self.assertAlmostEqual(settings.crease_angle, math.radians(47.5), places=4)
+            self.assertAlmostEqual(settings.aggressiveness, 8.25, places=4)
+            self.assertTrue(settings.symmetry_x)
+            self.assertFalse(settings.symmetry_y)
+            self.assertTrue(settings.symmetry_z)
+            self.assertFalse(settings.keep_backup)
+
+            # Verify operators export_preset / import_preset and invalid JSON guard
+            op_path = Path(tmpdir) / "op_preset.json"
+            self.assertEqual(
+                bpy.ops.poly_gone.export_preset(filepath=str(op_path)),
+                {"FINISHED"},
+            )
+            settings.target_tris = 200
+            self.assertEqual(
+                bpy.ops.poly_gone.import_preset(filepath=str(op_path)),
+                {"FINISHED"},
+            )
+            self.assertEqual(settings.target_tris, 1450)
+
+            bad_path = Path(tmpdir) / "bad.json"
+            bad_path.write_text("{not valid json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                import_settings_json(settings, bad_path)
+
+    def test_batch_optimize_skips_backups_and_restores(self) -> None:
+        from poly_gone.pipeline.batch import (
+            collect_target_mesh_objects,
+            restore_batch_backups,
+            run_batch_optimize,
+        )
+        from poly_gone.pipeline.runner import OptimizePipelineConfig, backup_original_object
+
+        batch_col = bpy.data.collections.new("BatchTargets")
+        bpy.context.scene.collection.children.link(batch_col)
+
+        obj_a = _create_bmesh_object(
+            "BatchMeshA",
+            lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=3, radius=1.2),
+        )
+        obj_b = _create_bmesh_object(
+            "BatchMeshB",
+            lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=3, radius=0.9),
+        )
+        stray_backup = _create_bmesh_object(
+            "Stray_PG_Backup",
+            lambda bm: bmesh.ops.create_cube(bm, size=1.0),
+        )
+        empty_obj = bpy.data.objects.new("BatchEmpty", None)
+        bpy.context.scene.collection.objects.link(empty_obj)
+
+        for obj in (obj_a, obj_b, stray_backup, empty_obj):
+            batch_col.objects.link(obj)
+            obj.select_set(True)
+
+        # Create real backup in _PolyGone_Backups and ensure backup object is selected too
+        real_backup = backup_original_object(bpy.context, obj_a)
+        real_backup.select_set(True)
+
+        selected_targets = collect_target_mesh_objects(bpy.context, scope="SELECTED")
+        self.assertEqual({o.name for o in selected_targets}, {"BatchMeshA", "BatchMeshB"})
+
+        col_targets = collect_target_mesh_objects(
+            bpy.context,
+            scope="COLLECTION",
+            collection=batch_col,
+        )
+        self.assertEqual({o.name for o in col_targets}, {"BatchMeshA", "BatchMeshB"})
+
+        # Direct batch optimize + restore (passing real_backup & stray_backup explicitly too -> skipped)
+        report = run_batch_optimize(
+            bpy.context,
+            [obj_a, obj_b, real_backup, stray_backup],
+            OptimizePipelineConfig(target_tris=90, strict_budget=True, keep_backup=True),
+        )
+        self.assertEqual(report.total_objects, 4)
+        self.assertEqual(report.succeeded, 2)
+        self.assertEqual(report.skipped, 2)
+        self.assertEqual(report.failed, 0)
+        self.assertLessEqual(len(obj_a.data.polygons), 90)
+        self.assertLessEqual(len(obj_b.data.polygons), 90)
+
+        restored_count = restore_batch_backups(bpy.context, [obj_a, obj_b, stray_backup])
+        self.assertEqual(restored_count, 2)
+        self.assertEqual(len(obj_a.data.polygons), 320)
+        self.assertEqual(len(obj_b.data.polygons), 320)
+
+        # Operator round-trip via COLLECTION scope
+        settings = bpy.context.scene.poly_gone
+        settings.batch_scope = "COLLECTION"
+        settings.batch_collection = batch_col
+        settings.target_tris = 80
+        settings.strict_budget = True
+        settings.keep_backup = True
+
+        self.assertEqual(bpy.ops.poly_gone.batch_optimize(), {"FINISHED"})
+        batch_state = bpy.context.scene.poly_gone_batch
+        self.assertTrue(batch_state.has_result)
+        self.assertEqual(batch_state.succeeded, 2)
+        self.assertEqual(batch_state.failed, 0)
+        self.assertLessEqual(batch_state.total_final_tris, 160)
+
+        self.assertEqual(bpy.ops.poly_gone.batch_restore(), {"FINISHED"})
+        self.assertEqual(len(obj_a.data.polygons), 320)
+        self.assertEqual(len(obj_b.data.polygons), 320)
+
+    def test_guide_crease_operators_in_edit_mode(self) -> None:
+        from poly_gone.ui.overlay import OverlayManager, build_overlay_data
+
+        obj = _create_bmesh_object(
+            "GuideCreaseGrid",
+            lambda bm: bmesh.ops.create_grid(bm, x_segments=2, y_segments=2, size=2.0),
+        )
+        bpy.context.view_layer.objects.active = obj
+
+        # Initially coplanar interior edges have no sharp/seam creases.
+        initial_ov = build_overlay_data(obj, crease_angle_rad=math.radians(35.0))
+        self.assertEqual(len(initial_ov.crease_lines), 0)
+
+        bpy.ops.object.mode_set(mode="EDIT")
+        try:
+            bpy.ops.mesh.select_all(action="DESELECT")
+            bm_edit = bmesh.from_edit_mesh(obj.data)
+            bm_edit.edges.ensure_lookup_table()
+            interior_edges = [e for e in bm_edit.edges if len(e.link_faces) == 2]
+            self.assertGreater(len(interior_edges), 0)
+            for edge in interior_edges:
+                edge.select_set(True)
+            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+
+            OverlayManager.enable(bpy.context, obj)
+            self.assertEqual(bpy.ops.poly_gone.mark_guide_crease(), {"FINISHED"})
+
+            bm_edit = bmesh.from_edit_mesh(obj.data)
+            for edge in bm_edit.edges:
+                if edge.select:
+                    self.assertTrue(edge.seam)
+                    self.assertFalse(edge.smooth)
+
+            cached = OverlayManager.get_cached_data()
+            self.assertIsNotNone(cached)
+            self.assertEqual(len(cached.crease_lines), len(interior_edges) * 2)
+
+            self.assertEqual(bpy.ops.poly_gone.clear_guide_crease(), {"FINISHED"})
+            bm_edit = bmesh.from_edit_mesh(obj.data)
+            for edge in bm_edit.edges:
+                if edge.select:
+                    self.assertFalse(edge.seam)
+                    self.assertTrue(edge.smooth)
+
+            cached_after = OverlayManager.get_cached_data()
+            self.assertIsNotNone(cached_after)
+            self.assertEqual(len(cached_after.crease_lines), 0)
+        finally:
+            bpy.ops.object.mode_set(mode="OBJECT")
+
+    def test_benchmark_suite_passes(self) -> None:
+        from poly_gone.tests.benchmark import run_benchmark_suite
+
+        results = run_benchmark_suite(verbose=True)
+        self.assertEqual(len(results), 4)
+        self.assertEqual(
+            {r.name for r in results},
+            {"AI_FUSED_SOUP", "CAD_BOOLEAN_PLATE", "ORGANIC_SCAN", "KITBASH_SOLIDS"},
+        )
+        for res in results:
+            self.assertTrue(res.budget_met, f"{res.name} failed strict budget")
+            self.assertEqual(res.final_non_manifold_edges, 0, f"{res.name} left non-manifold edges")
+
+    def test_epic4_cold_audit_regressions(self) -> None:
+        import json
+        import tempfile
+        from types import SimpleNamespace
+
+        from poly_gone.core.repair import repair_bmesh
+        from poly_gone.pipeline.batch import restore_batch_backups
+        from poly_gone.pipeline.presets import import_settings_json
+        from poly_gone.pipeline.runner import backup_original_object
+        from poly_gone.ui import _on_load_pre
+        from poly_gone.ui.overlay import OverlayManager, build_overlay_data
+
+        # 1. Sparse JSON import resets modified fields even when settings.preset already matches.
+        settings = bpy.context.scene.poly_gone
+        settings.preset = "GAME_ASSET"
+        settings.strict_budget = False
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sparse_path = Path(tmpdir) / "sparse.json"
+            sparse_path.write_text(
+                json.dumps({"schema_version": 1, "preset": "GAME_ASSET", "target_tris": 777}),
+                encoding="utf-8",
+            )
+            import_settings_json(settings, sparse_path)
+            self.assertTrue(settings.strict_budget)
+            self.assertEqual(settings.target_tris, 777)
+
+        # 2. '//' relative path on unsaved blend cancels cleanly without WinError/PermissionError.
+        self.assertEqual(bpy.ops.poly_gone.export_preset(filepath="//unsaved_preset.json"), {"CANCELLED"})
+        self.assertEqual(bpy.ops.poly_gone.import_preset(filepath="//unsaved_preset.json"), {"CANCELLED"})
+
+        # 3. restore_batch_backups isolates broken objects and still restores valid ones.
+        obj_valid = _create_bmesh_object("BatchRestoreValid", lambda bm: bmesh.ops.create_cube(bm, size=2.0))
+        backup_original_object(bpy.context, obj_valid)
+        broken_obj = SimpleNamespace(type="MESH", data=True, name="BrokenMock", users_collection=())
+        restored_count = restore_batch_backups(bpy.context, [broken_obj, obj_valid])
+        self.assertEqual(restored_count, 1)
+
+        # 4. load_pre + repair_mesh re-enables OverlayManager when settings.show_overlay is True.
+        bpy.context.view_layer.objects.active = obj_valid
+        settings.show_overlay = True
+        OverlayManager.enable(bpy.context, obj_valid)
+        _on_load_pre("")
+        self.assertFalse(OverlayManager.is_enabled())
+        self.assertEqual(bpy.ops.poly_gone.repair_mesh(), {"FINISHED"})
+        self.assertTrue(OverlayManager.is_enabled())
+        OverlayManager.disable()
+
+        # 5. NaN vertex and NaN heatmap_max_pct never poison overlay or repair_bmesh.
+        nan_obj = _create_bmesh_object("NaNSafeObj", lambda bm: bmesh.ops.create_cube(bm, size=2.0))
+        backup_original_object(bpy.context, nan_obj)
+        bm_nan = bmesh.new()
+        bm_nan.from_mesh(nan_obj.data)
+        bm_nan.verts.ensure_lookup_table()
+        bm_nan.verts[0].co.x = float("nan")
+        bm_nan.to_mesh(nan_obj.data)
+        ov_data = build_overlay_data(nan_obj, heatmap_max_pct=float("nan"))
+        self.assertTrue(all(math.isfinite(c) for pt in ov_data.heatmap_tris for c in pt))
+        self.assertTrue(all(math.isfinite(ch) for col in ov_data.heatmap_colors for ch in col))
+        repair_bmesh(bm_nan)
+        self.assertTrue(all(math.isfinite(v.co.x) and math.isfinite(v.co.y) and math.isfinite(v.co.z) for v in bm_nan.verts))
+        bm_nan.free()
+
+
 def main() -> None:
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite(
@@ -1039,6 +1446,7 @@ def main() -> None:
             loader.loadTestsFromTestCase(TestPolyGonePhase1),
             loader.loadTestsFromTestCase(TestPolyGonePhase2),
             loader.loadTestsFromTestCase(TestPolyGonePhase3),
+            loader.loadTestsFromTestCase(TestPolyGonePhase4),
         ]
     )
     result = unittest.TextTestRunner(verbosity=2).run(suite)

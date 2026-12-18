@@ -82,14 +82,14 @@ def compute_deviation_metrics(
     step_out = max(1, len(out_verts) // max_samples)
     for idx in range(0, len(out_verts), step_out):
         _, _, _, dist = ref_bvh.find_nearest(out_verts[idx].co)
-        if dist is not None:
+        if dist is not None and math.isfinite(dist):
             distances.append(dist)
 
     ref_verts = ref_bm.verts
     step_ref = max(1, len(ref_verts) // max_samples)
     for idx in range(0, len(ref_verts), step_ref):
         _, _, _, dist = out_bvh.find_nearest(ref_verts[idx].co)
-        if dist is not None:
+        if dist is not None and math.isfinite(dist):
             distances.append(dist)
 
     if not distances:

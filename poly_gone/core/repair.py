@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import bmesh
 import bpy
@@ -170,6 +171,13 @@ def _try_manifold_union_or_clean(bm: bmesh.types.BMesh, force_watertight: bool) 
 def repair_bmesh(bm: bmesh.types.BMesh, config: RepairConfig | None = None) -> RepairReport:
     """Repair a BMesh in place: purge debris/degenerates, weld, fix normals, and union solids."""
     cfg = config or RepairConfig()
+    # Strip non-finite (NaN/Inf) vertices first so bounding-box math is never poisoned.
+    non_finite_verts = [
+        v for v in bm.verts if not (math.isfinite(v.co.x) and math.isfinite(v.co.y) and math.isfinite(v.co.z))
+    ]
+    if non_finite_verts:
+        bmesh.ops.delete(bm, geom=non_finite_verts, context="VERTS")
+
     with recentered_bmesh(bm) as (_, scale):
         bm.verts.ensure_lookup_table()
         bm.edges.ensure_lookup_table()

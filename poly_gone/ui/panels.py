@@ -6,6 +6,7 @@ import bpy
 from bpy.types import Panel
 
 from ..pipeline.runner import BACKUP_PROP_KEY
+from .overlay import OverlayManager
 
 
 class POLYGONE_PT_main(Panel):
@@ -22,6 +23,7 @@ class POLYGONE_PT_main(Panel):
         settings = context.scene.poly_gone
         audit = context.scene.poly_gone_audit
         opt = context.scene.poly_gone_opt
+        batch = context.scene.poly_gone_batch
         obj = context.active_object
 
         # Top mode switcher (Simple vs Advanced)
@@ -55,6 +57,10 @@ class POLYGONE_PT_main(Panel):
             opt_box.prop(settings, "target_tris")
             opt_box.prop(settings, "strict_budget")
         else:
+            opt_box.prop(settings, "preset")
+            preset_io_row = opt_box.row(align=True)
+            preset_io_row.operator("poly_gone.export_preset", text="Export Preset JSON", icon="EXPORT")
+            preset_io_row.operator("poly_gone.import_preset", text="Import Preset JSON", icon="IMPORT")
             opt_box.prop(settings, "target_tris")
             opt_box.prop(settings, "strict_budget")
             opt_box.prop(settings, "crease_angle")
@@ -72,6 +78,12 @@ class POLYGONE_PT_main(Panel):
             sym_row.prop(settings, "symmetry_x", toggle=True)
             sym_row.prop(settings, "symmetry_y", toggle=True)
             sym_row.prop(settings, "symmetry_z", toggle=True)
+
+        guide_row = opt_box.row(align=True)
+        guide_row.enabled = obj is not None and obj.type == "MESH" and obj.mode == "EDIT"
+        guide_row.label(text="Guide Creases:")
+        guide_row.operator("poly_gone.mark_guide_crease", text="Mark", icon="EDGESEL")
+        guide_row.operator("poly_gone.clear_guide_crease", text="Clear", icon="X")
 
         # 3. Execute & Results
         run_box = layout.box()
@@ -126,6 +138,63 @@ class POLYGONE_PT_main(Panel):
         restore_col = btn_row.column(align=True)
         restore_col.enabled = has_backup
         restore_col.operator("poly_gone.restore_backup", text="Restore", icon="LOOP_BACK")
+
+        # 5. Overlay & Heatmap
+        ov_box = layout.box()
+        ov_box.label(text="5. Overlay & Heatmap", icon="SHADING_WIRE")
+        overlay_active = OverlayManager.is_enabled()
+        ov_row = ov_box.row(align=True)
+        ov_row.operator(
+            "poly_gone.toggle_overlay",
+            text="Hide Overlay" if overlay_active else "Show Overlay",
+            icon="HIDE_OFF" if overlay_active else "HIDE_ON",
+            depress=overlay_active,
+        )
+        ov_row.operator("poly_gone.refresh_overlay", text="", icon="FILE_REFRESH")
+
+        flags_row = ov_box.row(align=True)
+        flags_row.prop(settings, "overlay_creases", toggle=True)
+        flags_row.prop(settings, "overlay_defects", toggle=True)
+        flags_row.prop(settings, "overlay_heatmap", toggle=True)
+        if settings.overlay_heatmap or settings.ui_mode == "ADVANCED":
+            ov_box.prop(settings, "heatmap_max_pct")
+
+        ov_data = OverlayManager.get_cached_data() if overlay_active else None
+        if ov_data is not None:
+            ov_col = ov_box.column(align=True)
+            ov_col.label(
+                text=(
+                    f"[{ov_data.object_name}] Creases: {len(ov_data.crease_lines) // 2} | "
+                    f"Defects: {len(ov_data.non_manifold_lines) // 2} | Poles: {len(ov_data.high_pole_points)}"
+                )
+            )
+            if ov_data.has_backup_ref:
+                ov_col.label(text=f"Heatmap Max Drift: {ov_data.max_drift_pct:.2f}%")
+
+        # 6. Batch Optimize / Restore
+        batch_box = layout.box()
+        batch_box.label(text="6. Batch Optimize / Restore", icon="DOCUMENTS")
+        scope_row = batch_box.row(align=True)
+        scope_row.prop(settings, "batch_scope", expand=True)
+        if settings.batch_scope == "COLLECTION":
+            batch_box.prop(settings, "batch_collection")
+        batch_btn_row = batch_box.row(align=True)
+        batch_btn_row.operator("poly_gone.batch_optimize", text="Batch Optimize", icon="PLAY")
+        batch_btn_row.operator("poly_gone.batch_restore", text="Batch Restore", icon="LOOP_BACK")
+
+        if batch.has_result:
+            b_col = batch_box.column(align=True)
+            b_col.label(
+                text=(
+                    f"Batch: {batch.succeeded}/{batch.total_objects} OK | "
+                    f"Skipped: {batch.skipped} | Failed: {batch.failed}"
+                )
+            )
+            b_col.label(
+                text=f"Total Tris: {batch.total_initial_tris:,} -> {batch.total_final_tris:,}"
+            )
+            if batch.error_summary:
+                b_col.label(text=batch.error_summary, icon="ERROR")
 
 
 _CLASSES = (POLYGONE_PT_main,)

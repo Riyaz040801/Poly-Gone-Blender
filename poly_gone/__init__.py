@@ -9,6 +9,7 @@ from bpy.props import BoolProperty, FloatProperty, StringProperty
 from bpy.types import AddonPreferences
 
 from . import ui
+from .ui.overlay import OverlayManager
 
 
 class PolyGonePreferences(AddonPreferences):
@@ -57,6 +58,7 @@ def register() -> None:
 
 def unregister() -> None:
     """Unregister Poly Gone UI, properties, and preferences."""
+    OverlayManager.disable()
     ui.unregister()
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
