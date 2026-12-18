@@ -1,0 +1,26 @@
+schema_version = "1.0.0"
+
+id = "poly_gone"
+version = "0.1.0"
+name = "Poly Gone"
+tagline = "Feature-aware mesh optimizer, healer, and edge-flow remesher"
+maintainer = "Poly Gone Contributors"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+tags = [
+  "Mesh",
+  "Modeling",
+]
+
+platforms = [
+  "windows-x64",
+]
+
+[permissions]
+files = "Optional external QuadWild binary and preset import/export"

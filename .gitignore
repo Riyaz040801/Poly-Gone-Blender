@@ -1,0 +1,17 @@
+# Python & Blender artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.blend1
+*.blend2
+
+# Build & packaged wheels (fetched or built locally)
+dist/
+build/
+poly_gone/wheels/*.whl
+
+# IDE & OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
