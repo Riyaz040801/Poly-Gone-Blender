@@ -26,10 +26,23 @@ foreach ($exe in $Blenders) {
 if ($BuildExtension) {
     $OutDir = Join-Path $RepoRoot "dist"
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-    & "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --factory-startup --command extension build `
-        --source-dir (Join-Path $RepoRoot "poly_gone") `
-        --output-dir $OutDir
-    if ($LASTEXITCODE -ne 0) {
-        throw "Extension build failed with exit code $LASTEXITCODE"
+
+    $StageDir = Join-Path $env:TEMP ("poly_gone_stage_" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+    try {
+        Copy-Item -Path (Join-Path $RepoRoot "poly_gone\*") -Destination $StageDir -Recurse -Force
+        Remove-Item -Path (Join-Path $StageDir "tests") -Recurse -Force -ErrorAction SilentlyContinue
+        Get-ChildItem -Path $StageDir -Directory -Recurse -Filter "__pycache__" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
+        & "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --factory-startup --command extension build `
+            --source-dir $StageDir `
+            --output-dir $OutDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "Extension build failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        if (Test-Path $StageDir) {
+            Remove-Item -Path $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }

@@ -1,4 +1,4 @@
-"""Blender operators for Poly Gone mesh auditing and non-destructive backup/restore."""
+"""Blender operators for Poly Gone mesh auditing, repair, culling, optimization, and backup/restore."""
 
 from __future__ import annotations
 
@@ -6,7 +6,16 @@ import bpy
 from bpy.types import Operator
 
 from ..core.audit import audit_mesh
-from ..pipeline.runner import BACKUP_PROP_KEY, backup_original_object, restore_original_object
+from ..core.occlusion import cull_occluded_object
+from ..core.repair import RepairConfig, repair_mesh_object
+from ..pipeline.runner import (
+    BACKUP_PROP_KEY,
+    OptimizePipelineConfig,
+    _get_owned_backup,
+    backup_original_object,
+    restore_original_object,
+    run_optimize_pipeline,
+)
 
 
 def _active_mesh_object(context: bpy.types.Context) -> bpy.types.Object | None:
@@ -14,6 +23,14 @@ def _active_mesh_object(context: bpy.types.Context) -> bpy.types.Object | None:
     if obj is not None and obj.type == "MESH" and obj.data is not None:
         return obj
     return None
+
+
+def _ensure_backup_if_enabled(context: bpy.types.Context, obj: bpy.types.Object) -> None:
+    settings = context.scene.poly_gone
+    if not settings.keep_backup:
+        return
+    if _get_owned_backup(obj) is None:
+        backup_original_object(context, obj)
 
 
 class POLYGONE_OT_audit_mesh(Operator):
@@ -111,8 +128,119 @@ class POLYGONE_OT_restore_backup(Operator):
         return {"FINISHED"}
 
 
+class POLYGONE_OT_repair_mesh(Operator):
+    """Heal loose debris, non-manifold edges, and optional watertightness on the active mesh"""
+
+    bl_idname = "poly_gone.repair_mesh"
+    bl_label = "Repair Mesh"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _active_mesh_object(context) is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        obj = _active_mesh_object(context)
+        if obj is None:
+            return {"CANCELLED"}
+
+        _ensure_backup_if_enabled(context, obj)
+        settings = context.scene.poly_gone
+        report = repair_mesh_object(
+            obj,
+            RepairConfig(force_watertight=settings.force_watertight),
+        )
+        self.report(
+            {"INFO"},
+            f"Poly Gone Heal ({obj.name}): welded {report.welded_verts} verts, "
+            f"purged {report.purged_debris_faces} debris faces, filled {report.filled_holes} holes, "
+            f"manifold_repaired={report.manifold_repaired}, non_manifold={report.final_non_manifold_edges}",
+        )
+        return {"FINISHED"}
+
+
+class POLYGONE_OT_cull_occluded(Operator):
+    """Strip completely hidden interior geometry from the active mesh"""
+
+    bl_idname = "poly_gone.cull_occluded"
+    bl_label = "Cull Occluded Internals"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _active_mesh_object(context) is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        obj = _active_mesh_object(context)
+        if obj is None:
+            return {"CANCELLED"}
+
+        _ensure_backup_if_enabled(context, obj)
+        report = cull_occluded_object(obj)
+        self.report(
+            {"INFO"},
+            f"Poly Gone Cull ({obj.name}): removed {report.culled_faces} faces "
+            f"({report.culled_islands} hidden islands), {report.remaining_faces} faces remaining",
+        )
+        return {"FINISHED"}
+
+
+class POLYGONE_OT_optimize_budget(Operator):
+    """Run full Phase 2 optimization (repair, internal cull, coplanar dissolve, and exact triangle budget)"""
+
+    bl_idname = "poly_gone.optimize_budget"
+    bl_label = "Optimize Mesh"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _active_mesh_object(context) is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        obj = _active_mesh_object(context)
+        if obj is None:
+            return {"CANCELLED"}
+
+        settings = context.scene.poly_gone
+        cfg = OptimizePipelineConfig(
+            target_tris=settings.target_tris,
+            strict_budget=settings.strict_budget,
+            crease_angle_rad=settings.crease_angle,
+            heal_non_manifold=settings.heal_non_manifold,
+            force_watertight=settings.force_watertight,
+            cull_internals=settings.cull_internals,
+            dissolve_coplanar=settings.dissolve_coplanar,
+            lock_features=settings.lock_features,
+            aggressiveness=settings.aggressiveness,
+            keep_backup=settings.keep_backup,
+        )
+        report = run_optimize_pipeline(context, obj, cfg)
+
+        opt_state = context.scene.poly_gone_opt
+        opt_state.has_result = True
+        opt_state.object_name = report.object_name
+        opt_state.initial_tris = report.initial_tris
+        opt_state.final_tris = report.final_tris
+        opt_state.culled_faces = report.occlusion.culled_faces if report.occlusion is not None else 0
+        opt_state.culled_islands = report.occlusion.culled_islands if report.occlusion is not None else 0
+        opt_state.manifold_repaired = report.repair.manifold_repaired if report.repair is not None else False
+        opt_state.budget_met = report.budget.budget_met
+        opt_state.mean_error_pct = report.budget.deviation.mean_error_pct
+        opt_state.max_error_pct = report.budget.deviation.max_error_pct
+
+        self.report(
+            {"INFO"},
+            f"Poly Gone Optimized ({report.object_name}): {report.initial_tris:,} -> {report.final_tris:,} tris | "
+            f"Culled: {opt_state.culled_faces} faces | Max Drift: {opt_state.max_error_pct:.2f}%",
+        )
+        return {"FINISHED"}
+
+
 _CLASSES = (
     POLYGONE_OT_audit_mesh,
+    POLYGONE_OT_repair_mesh,
+    POLYGONE_OT_cull_occluded,
+    POLYGONE_OT_optimize_budget,
     POLYGONE_OT_backup_snapshot,
     POLYGONE_OT_restore_backup,
 )

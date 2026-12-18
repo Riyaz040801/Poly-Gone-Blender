@@ -43,6 +43,70 @@ class PolyGoneAuditResult(PropertyGroup):
     health_score: IntProperty(default=100, min=0, max=100)
 
 
+class PolyGoneOptimizeResult(PropertyGroup):
+    """Stores the most recent Phase 2 optimization summary for display in the N-Panel."""
+
+    has_result: BoolProperty(default=False)
+    object_name: StringProperty(default="")
+    initial_tris: IntProperty(default=0)
+    final_tris: IntProperty(default=0)
+    culled_faces: IntProperty(default=0)
+    culled_islands: IntProperty(default=0)
+    manifold_repaired: BoolProperty(default=False)
+    budget_met: BoolProperty(default=False)
+    mean_error_pct: FloatProperty(default=0.0, min=0.0)
+    max_error_pct: FloatProperty(default=0.0, min=0.0)
+
+
+_PRESET_DEFAULTS: dict[str, dict[str, object]] = {
+    "GAME_ASSET": {
+        "strict_budget": True,
+        "cull_internals": True,
+        "heal_non_manifold": True,
+        "force_watertight": False,
+        "dissolve_coplanar": True,
+        "lock_features": True,
+        "aggressiveness": 7.0,
+    },
+    "SUBD_READY": {
+        "strict_budget": False,
+        "cull_internals": True,
+        "heal_non_manifold": True,
+        "force_watertight": False,
+        "dissolve_coplanar": True,
+        "lock_features": True,
+        "aggressiveness": 5.0,
+    },
+    "PRINT_WATERTIGHT": {
+        "strict_budget": True,
+        "cull_internals": True,
+        "heal_non_manifold": True,
+        "force_watertight": True,
+        "dissolve_coplanar": True,
+        "lock_features": True,
+        "aggressiveness": 6.0,
+    },
+    "AI_CLEANUP": {
+        "strict_budget": True,
+        "cull_internals": True,
+        "heal_non_manifold": True,
+        "force_watertight": False,
+        "dissolve_coplanar": True,
+        "lock_features": True,
+        "aggressiveness": 7.0,
+    },
+}
+
+
+def _on_preset_update(settings: "PolyGoneSettings", _context: bpy.types.Context) -> None:
+    """Apply preset defaults to Phase 2 optimization settings when preset changes."""
+    values = _PRESET_DEFAULTS.get(settings.preset)
+    if not values:
+        return
+    for field_name, val in values.items():
+        setattr(settings, field_name, val)
+
+
 class PolyGoneSettings(PropertyGroup):
     """User-facing settings for Poly Gone N-Panel (Simple & Advanced modes)."""
 
@@ -63,6 +127,7 @@ class PolyGoneSettings(PropertyGroup):
             ("AI_CLEANUP", "AI Mesh Cleanup", "Heal fused/non-manifold AI geometry and rebuild clean flow"),
         ],
         default="AI_CLEANUP",
+        update=_on_preset_update,
     )
     engine_mode: EnumProperty(
         name="Engine",
@@ -80,6 +145,11 @@ class PolyGoneSettings(PropertyGroup):
         min=12,
         soft_max=500000,
     )
+    strict_budget: BoolProperty(
+        name="Strict Budget",
+        description="Relax feature locks if needed to strictly meet target triangle budget",
+        default=True,
+    )
     crease_angle: FloatProperty(
         name="Crease Angle",
         description="Angle above which edges are locked as hard features",
@@ -87,6 +157,11 @@ class PolyGoneSettings(PropertyGroup):
         min=math.radians(1.0),
         max=math.radians(179.0),
         subtype="ANGLE",
+    )
+    dissolve_coplanar: BoolProperty(
+        name="Dissolve Coplanar",
+        description="Merge redundant coplanar triangles before simplifying",
+        default=True,
     )
     cull_internals: BoolProperty(
         name="Cull Hidden Internals",
@@ -98,6 +173,23 @@ class PolyGoneSettings(PropertyGroup):
         description="Purge loose debris and repair non-manifold/open cracks before remeshing",
         default=True,
     )
+    force_watertight: BoolProperty(
+        name="Force Watertight",
+        description="Force manifold3d solid repair even on meshes with open boundaries",
+        default=False,
+    )
+    lock_features: BoolProperty(
+        name="Lock Features",
+        description="Preserve sharp crease edges and boundaries during simplification",
+        default=True,
+    )
+    aggressiveness: FloatProperty(
+        name="Aggressiveness",
+        description="Simplification aggressiveness (higher allows more geometry collapse)",
+        default=7.0,
+        min=0.0,
+        max=10.0,
+    )
     symmetry_x: BoolProperty(name="X", description="Enforce X symmetry", default=False)
     symmetry_y: BoolProperty(name="Y", description="Enforce Y symmetry", default=False)
     symmetry_z: BoolProperty(name="Z", description="Enforce Z symmetry", default=False)
@@ -108,7 +200,7 @@ class PolyGoneSettings(PropertyGroup):
     )
 
 
-_CLASSES = (PolyGoneAuditResult, PolyGoneSettings)
+_CLASSES = (PolyGoneAuditResult, PolyGoneOptimizeResult, PolyGoneSettings)
 
 
 def register() -> None:
@@ -117,10 +209,13 @@ def register() -> None:
         bpy.utils.register_class(cls)
     bpy.types.Scene.poly_gone = PointerProperty(type=PolyGoneSettings)
     bpy.types.Scene.poly_gone_audit = PointerProperty(type=PolyGoneAuditResult)
+    bpy.types.Scene.poly_gone_opt = PointerProperty(type=PolyGoneOptimizeResult)
 
 
 def unregister() -> None:
     """Remove Scene PropertyGroups and unregister classes."""
+    if hasattr(bpy.types.Scene, "poly_gone_opt"):
+        del bpy.types.Scene.poly_gone_opt
     if hasattr(bpy.types.Scene, "poly_gone_audit"):
         del bpy.types.Scene.poly_gone_audit
     if hasattr(bpy.types.Scene, "poly_gone"):

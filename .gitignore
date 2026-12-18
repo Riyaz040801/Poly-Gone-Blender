@@ -9,6 +9,7 @@ __pycache__/
 dist/
 build/
 poly_gone/wheels/*.whl
+.dev_site_py*/
 
 # IDE & OS
 .vscode/

@@ -22,5 +22,12 @@ platforms = [
   "windows-x64",
 ]
 
+wheels = [
+  "./wheels/manifold3d-4.0.0-cp311-cp311-win_amd64.whl",
+  "./wheels/manifold3d-4.0.0-cp313-cp313-win_amd64.whl",
+  "./wheels/fast_simplification-0.2.0-cp311-cp311-win_amd64.whl",
+  "./wheels/fast_simplification-0.2.0-cp313-cp313-win_amd64.whl",
+]
+
 [permissions]
 files = "Optional external QuadWild binary and preset import/export"

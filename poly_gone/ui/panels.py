@@ -21,6 +21,7 @@ class POLYGONE_PT_main(Panel):
         layout = self.layout
         settings = context.scene.poly_gone
         audit = context.scene.poly_gone_audit
+        opt = context.scene.poly_gone_opt
         obj = context.active_object
 
         # Top mode switcher (Simple vs Advanced)
@@ -52,21 +53,60 @@ class POLYGONE_PT_main(Panel):
         if settings.ui_mode == "SIMPLE":
             opt_box.prop(settings, "preset")
             opt_box.prop(settings, "target_tris")
+            opt_box.prop(settings, "strict_budget")
         else:
-            opt_box.prop(settings, "engine_mode")
             opt_box.prop(settings, "target_tris")
+            opt_box.prop(settings, "strict_budget")
             opt_box.prop(settings, "crease_angle")
+            opt_box.prop(settings, "aggressiveness")
+            opt_box.prop(settings, "lock_features")
+            opt_box.prop(settings, "dissolve_coplanar")
             opt_box.prop(settings, "heal_non_manifold")
+            opt_box.prop(settings, "force_watertight")
             opt_box.prop(settings, "cull_internals")
-            sym_row = opt_box.row(align=True)
+            p3_box = opt_box.box()
+            p3_box.enabled = False
+            p3_box.label(text="Phase 3 (Upcoming): Engine & Symmetry")
+            p3_box.prop(settings, "engine_mode")
+            sym_row = p3_box.row(align=True)
             sym_row.label(text="Symmetry:")
             sym_row.prop(settings, "symmetry_x", toggle=True)
             sym_row.prop(settings, "symmetry_y", toggle=True)
             sym_row.prop(settings, "symmetry_z", toggle=True)
 
-        # 3. Non-Destructive Backup Stack
+        # 3. Execute & Results
+        run_box = layout.box()
+        run_box.label(text="3. Optimize & Repair", icon="PLAY")
+        primary_col = run_box.column(align=True)
+        primary_col.scale_y = 1.3
+        primary_col.operator("poly_gone.optimize_budget", text="Optimize Mesh", icon="MOD_DECIM")
+
+        if settings.ui_mode == "ADVANCED":
+            util_row = run_box.row(align=True)
+            util_row.operator("poly_gone.repair_mesh", text="Heal Only", icon="TOOL_SETTINGS")
+            util_row.operator("poly_gone.cull_occluded", text="Cull Internals", icon="XRAY")
+
+        if opt.has_result:
+            opt_stale = obj is None or obj.name != opt.object_name
+            res_row = run_box.row()
+            status_word = "Budget Met" if opt.budget_met else "Over Budget"
+            res_label = f"{opt.initial_tris:,} -> {opt.final_tris:,} tris ({status_word})"
+            if opt_stale:
+                res_label = f"[{opt.object_name}] " + res_label
+            res_row.label(text=res_label, icon="CHECKMARK" if opt.budget_met else "ERROR")
+
+            res_col = run_box.column(align=True)
+            res_col.label(
+                text=(
+                    f"Culled: {opt.culled_faces:,} faces ({opt.culled_islands} islands) | "
+                    f"Manifold Heal: {'Yes' if opt.manifold_repaired else 'No'}"
+                )
+            )
+            res_col.label(text=f"Surface Drift: Mean {opt.mean_error_pct:.2f}% | Max {opt.max_error_pct:.2f}%")
+
+        # 4. Non-Destructive Backup Stack
         stack_box = layout.box()
-        stack_box.label(text="3. Non-Destructive Stack", icon="FILE_BACKUP")
+        stack_box.label(text="4. Non-Destructive Stack", icon="FILE_BACKUP")
         stack_box.prop(settings, "keep_backup")
         btn_row = stack_box.row(align=True)
         btn_row.operator("poly_gone.backup_snapshot", text="Snapshot", icon="DUPLICATE")
