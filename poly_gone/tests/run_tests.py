@@ -276,8 +276,16 @@ class TestPolyGonePhase2(unittest.TestCase):
                 SimplifyConfig(target_tris=200, dissolve_coplanar=False),
             )
             self.assertGreater(simp_report.initial_tris, 1000)
-            self.assertTrue(simp_report.used_fast_simplification)
             self.assertLessEqual(simp_report.final_tris, 200)
+            # Epic 5 promotes C++ DECIMATE(COLLAPSE) as primary; verify fast_simplification fallback still works directly too.
+            from poly_gone.core.simplify import _run_fast_simplification
+            bm_fast = bmesh.new()
+            try:
+                bmesh.ops.create_icosphere(bm_fast, subdivisions=4, radius=1.0)
+                self.assertTrue(_run_fast_simplification(bm_fast, 200, True, math.radians(35.0), math.radians(1.5), 3.0))
+                self.assertLessEqual(sum(max(1, len(f.verts) - 2) for f in bm_fast.faces), 200)
+            finally:
+                bm_fast.free()
         finally:
             bm_simp.free()
 
@@ -334,7 +342,8 @@ class TestPolyGonePhase2(unittest.TestCase):
         self.assertLessEqual(report.final_tris, 200)
         self.assertTrue(report.budget.budget_met)
         self.assertIsNotNone(report.repair)
-        self.assertTrue(report.repair.manifold_repaired)
+        # Epic 5 keeps force_watertight=False non-destructive (no auto-boolean fusing separate islands).
+        self.assertFalse(report.repair.manifold_repaired)
         self.assertIsNotNone(report.occlusion)
         self.assertTrue(bool(obj.get(BACKUP_PROP_KEY)))
 
@@ -1391,7 +1400,7 @@ class TestPolyGonePhase4(unittest.TestCase):
         # 1. Sparse JSON import resets modified fields even when settings.preset already matches.
         settings = bpy.context.scene.poly_gone
         settings.preset = "GAME_ASSET"
-        settings.strict_budget = False
+        settings.strict_budget = True
         with tempfile.TemporaryDirectory() as tmpdir:
             sparse_path = Path(tmpdir) / "sparse.json"
             sparse_path.write_text(
@@ -1399,7 +1408,7 @@ class TestPolyGonePhase4(unittest.TestCase):
                 encoding="utf-8",
             )
             import_settings_json(settings, sparse_path)
-            self.assertTrue(settings.strict_budget)
+            self.assertFalse(settings.strict_budget)
             self.assertEqual(settings.target_tris, 777)
 
         # 2. '//' relative path on unsaved blend cancels cleanly without WinError/PermissionError.
@@ -1439,6 +1448,367 @@ class TestPolyGonePhase4(unittest.TestCase):
         bm_nan.free()
 
 
+class TestPolyGonePhase5(unittest.TestCase):
+    """Phase 5 structure preservation, 1.5M+ coarse funnel, separator, HUD & UI tests."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.pkg = importlib.import_module("poly_gone")
+        cls.pkg.register()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.pkg.unregister()
+
+    def setUp(self) -> None:
+        _clear_scene()
+
+    def tearDown(self) -> None:
+        from poly_gone.ui.overlay import OverlayManager
+        from poly_gone.ui.progress import cancel_active_progress
+
+        cancel_active_progress(bpy.context)
+        OverlayManager.disable()
+
+    def test_structure_preservation_beveled_cad_and_open_shells(self) -> None:
+        from poly_gone.core.remesh_organic import OrganicRemeshConfig, remesh_organic_bmesh
+        from poly_gone.pipeline.runner import OptimizePipelineConfig, run_optimize_pipeline
+
+        # 1. Multi-part beveled CAD assembly (housing + 4 fasteners, 2 materials) -> 50% budget
+        def build_cad_assembly(bm: bmesh.types.BMesh) -> None:
+            ret = bmesh.ops.create_cube(bm, size=2.0)
+            verts = ret["verts"]
+            edges = list({e for v in verts for e in v.link_edges})
+            bmesh.ops.bevel(bm, geom=edges, offset=0.15, segments=3, affect="EDGES")
+            for f in bm.faces:
+                f.material_index = 0
+                f.smooth = True
+            for i, (px, py) in enumerate(((-0.6, -0.6), (0.6, -0.6), (-0.6, 0.6), (0.6, 0.6))):
+                ret_b = bmesh.ops.create_cone(
+                    bm,
+                    cap_ends=True,
+                    cap_tris=False,
+                    segments=12,
+                    radius1=0.08,
+                    radius2=0.08,
+                    depth=0.2,
+                    matrix=Matrix.Translation((px, py, 1.05)),
+                )
+                for v in ret_b["verts"]:
+                    for f in v.link_faces:
+                        f.material_index = 1
+
+        cad_obj = _create_bmesh_object("Epic5CADAssembly", build_cad_assembly)
+        cad_obj.data.materials.append(bpy.data.materials.new("BodyMat"))
+        cad_obj.data.materials.append(bpy.data.materials.new("BoltMat"))
+        init_tris = sum(max(1, len(p.vertices) - 2) for p in cad_obj.data.polygons)
+
+        rep = run_optimize_pipeline(
+            bpy.context,
+            cad_obj,
+            OptimizePipelineConfig(
+                target_tris=max(200, init_tris // 2),
+                engine_mode="HYBRID_AUTO",
+                keep_backup=False,
+            ),
+        )
+        self.assertEqual(rep.engine_used, "HARD_SURFACE")
+        self.assertLessEqual(rep.budget.deviation.max_error_pct, 0.5)
+        bm_chk = bmesh.new()
+        try:
+            bm_chk.from_mesh(cad_obj.data)
+            self.assertEqual(sum(1 for e in bm_chk.edges if e.is_boundary), 0)
+            mats_present = {f.material_index for f in bm_chk.faces}
+            self.assertEqual(mats_present, {0, 1})
+            from poly_gone.core._mesh_utils import collect_face_islands
+            self.assertEqual(len(collect_face_islands(bm_chk)), 5)
+        finally:
+            bm_chk.free()
+
+        # 2. Open-ended tube CAD shell -> never capped shut even under ORGANIC mode
+        bm_tube = bmesh.new()
+        try:
+            bmesh.ops.create_cone(bm_tube, cap_ends=False, segments=24, radius1=1.0, radius2=1.0, depth=2.0)
+            bm_tube.normal_update()
+            org_rep = remesh_organic_bmesh(
+                bm_tube,
+                OrganicRemeshConfig(target_tris=400, force_watertight=False),
+            )
+            self.assertGreater(sum(1 for e in bm_tube.edges if e.is_boundary), 0)
+            self.assertGreater(org_rep.final_tris, 0)
+        finally:
+            bm_tube.free()
+
+    def test_large_mesh_audit_benchmark_and_coarse_funnel(self) -> None:
+        import time
+        from poly_gone.core.audit import audit_mesh
+        from poly_gone.pipeline.runner import OptimizePipelineConfig, run_optimize_pipeline
+        from poly_gone.ui.overlay import OverlayManager
+
+        # 1. >1.5M triangle synthetic hard-surface mesh (3 subdivided cubes: 210^2 * 6 * 2 * 3 = 1,587,600 tris)
+        bm_big = bmesh.new()
+        try:
+            for ox in (-3.5, 0.0, 3.5):
+                ret = bmesh.ops.create_cube(bm_big, size=2.0, matrix=Matrix.Translation((ox, 0.0, 0.0)))
+                c_verts = set(ret["verts"])
+                c_edges = [e for e in bm_big.edges if e.verts[0] in c_verts and e.verts[1] in c_verts]
+                bmesh.ops.subdivide_edges(bm_big, edges=c_edges, cuts=209, use_grid_fill=True)
+            big_mesh = bpy.data.meshes.new("Epic5BigMesh")
+            bm_big.to_mesh(big_mesh)
+        finally:
+            bm_big.free()
+
+        big_obj = bpy.data.objects.new("Epic5BigObj", big_mesh)
+        bpy.context.scene.collection.objects.link(big_obj)
+        bpy.context.view_layer.objects.active = big_obj
+        big_obj.select_set(True)
+
+        t0 = time.perf_counter()
+        audit_rep = audit_mesh(big_obj)
+        audit_elapsed = time.perf_counter() - t0
+        self.assertGreater(audit_rep.tri_count, 1_500_000)
+        self.assertEqual(audit_rep.island_count, 3)
+        self.assertLess(audit_elapsed, 4.0)
+
+        opt_rep = run_optimize_pipeline(
+            bpy.context,
+            big_obj,
+            OptimizePipelineConfig(
+                target_tris=40_000,
+                strict_budget=True,
+                engine_mode="HARD_SURFACE",
+                keep_backup=True,
+            ),
+        )
+        self.assertTrue(opt_rep.coarse_funnel_used)
+        self.assertGreater(opt_rep.proxy_ref_tris, 0)
+        self.assertLessEqual(opt_rep.proxy_ref_tris, 250_000)
+        self.assertLessEqual(opt_rep.final_tris, 40_000)
+        self.assertTrue(opt_rep.budget.budget_met)
+
+        # Capped overlay rebuild against >1.5M backup completes quickly without crashing.
+        t_ov = time.perf_counter()
+        ov = OverlayManager.enable(bpy.context, big_obj)
+        self.assertIsNotNone(ov)
+        self.assertLess(time.perf_counter() - t_ov, 3.0)
+        OverlayManager.disable()
+
+        # 2. ORGANIC > 200K unconditionally triggers coarse pre-pass even when target_tris=100K (subdivisions=8 => 327,680 tris).
+        org_big = _create_bmesh_object(
+            "Epic5Org327K",
+            lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=8, radius=2.0),
+        )
+        org_rep = run_optimize_pipeline(
+            bpy.context,
+            org_big,
+            OptimizePipelineConfig(
+                target_tris=100_000,
+                engine_mode="ORGANIC",
+                keep_backup=False,
+            ),
+        )
+        self.assertGreater(org_rep.initial_tris, 200_000)
+        self.assertTrue(org_rep.coarse_funnel_used)
+        self.assertLessEqual(org_rep.final_tris, 100_000)
+
+    def test_mesh_separator_surface_profiles_open_cuts_and_proportional_batch(self) -> None:
+        from poly_gone.core.separate import (
+            SeparateConfig,
+            merge_separated_parts,
+            separate_mesh_object,
+        )
+        from poly_gone.pipeline.batch import run_batch_optimize
+        from poly_gone.pipeline.runner import OptimizePipelineConfig, restore_original_object, run_optimize_pipeline
+
+        # 1. Mixed assembly -> BY_SURFACE_ZONE + HardSurface_Parts / Organic_Parts sub-collections
+        def build_mixed(bm: bmesh.types.BMesh) -> None:
+            ret = bmesh.ops.create_cube(bm, size=2.0, matrix=Matrix.Translation((-3.0, 0.0, 0.0)))
+            cv = set(ret["verts"])
+            ce = [e for e in bm.edges if e.verts[0] in cv and e.verts[1] in cv]
+            bmesh.ops.subdivide_edges(bm, edges=ce, cuts=2, use_grid_fill=True)
+            bmesh.ops.create_icosphere(bm, subdivisions=3, radius=1.1, matrix=Matrix.Translation((3.0, 0.0, 0.0)))
+
+        mixed_obj = _create_bmesh_object("Epic5MixedSep", build_mixed)
+        sep_rep = separate_mesh_object(
+            bpy.context,
+            mixed_obj,
+            SeparateConfig(separation_mode="BY_SURFACE_ZONE", separation_surface_type="AUTO_DETECT"),
+        )
+        self.assertEqual(sep_rep.hard_surface_parts, 1)
+        self.assertEqual(sep_rep.organic_parts, 1)
+        self.assertIn("Epic5MixedSep_HardSurface_Parts", sep_rep.sub_collections)
+        self.assertIn("Epic5MixedSep_Organic_Parts", sep_rep.sub_collections)
+
+        parts = [bpy.data.objects[n] for n in sep_rep.created_objects]
+        batch_rep = run_batch_optimize(
+            bpy.context,
+            parts,
+            OptimizePipelineConfig(target_tris=400, strict_budget=True, engine_mode="HYBRID_AUTO"),
+            budget_allocation_mode="TOTAL_BUDGET",
+            honor_engine_override=True,
+        )
+        self.assertEqual(batch_rep.succeeded, 2)
+        self.assertEqual(batch_rep.budget_allocation_mode, "TOTAL_BUDGET")
+        self.assertLessEqual(batch_rep.total_final_tris, 450)
+
+        merge_rep = merge_separated_parts(bpy.context, parts, target_name="Epic5Merged")
+        self.assertGreater(merge_rep.total_tris, 0)
+        self.assertTrue(restore_original_object(bpy.context, mixed_obj))
+        self.assertIn(mixed_obj.name, bpy.context.scene.collection.objects)
+
+        # 2. Monolithic ORGANIC AUTO stays un-chunked; HARD_SURFACE SPATIAL_CHUNKS stamps open-cut & off-origin flags.
+        org_mono = _create_bmesh_object("Epic5OrgMono", lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=4, radius=1.5))
+        org_sep = separate_mesh_object(
+            bpy.context,
+            org_mono,
+            SeparateConfig(separation_mode="AUTO", separation_surface_type="ORGANIC", max_chunk_tris=500),
+        )
+        self.assertTrue(org_sep.skipped_spatial_for_organic)
+        self.assertEqual(org_sep.spatial_chunks_created, 0)
+
+        hs_mono = _create_bmesh_object("Epic5HSMono", lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=4, radius=1.5))
+        hs_sep = separate_mesh_object(
+            bpy.context,
+            hs_mono,
+            SeparateConfig(separation_mode="SPATIAL_CHUNKS", separation_surface_type="HARD_SURFACE", max_chunk_tris=600),
+        )
+        self.assertGreater(hs_sep.spatial_chunks_created, 1)
+        chunk_obj = bpy.data.objects[hs_sep.created_objects[0]]
+        self.assertTrue(bool(chunk_obj.get("poly_gone_has_open_cut")))
+        self.assertTrue(bool(chunk_obj.get("poly_gone_off_origin_part")))
+        chunk_rep = run_optimize_pipeline(
+            bpy.context,
+            chunk_obj,
+            OptimizePipelineConfig(target_tris=200, symmetry_x=True, engine_mode="HARD_SURFACE", keep_backup=False),
+        )
+        self.assertEqual(chunk_rep.symmetry_axes, ())
+
+    def test_modal_session_subprocess_qem_prompt_and_panel_registration(self) -> None:
+        from poly_gone.pipeline.presets import export_settings_json, import_settings_json
+        from poly_gone.pipeline.runner import OptimizePipelineConfig, create_optimize_session
+        from poly_gone.ui.panels import (
+            POLYGONE_PT_advanced,
+            POLYGONE_PT_batch,
+            POLYGONE_PT_diagnostics,
+            POLYGONE_PT_main,
+            POLYGONE_PT_overlay,
+            POLYGONE_PT_separator,
+        )
+        from poly_gone.ui.progress import SubprocessQEMJob, get_progress_state
+
+        # 1. OptimizePipelineSession abort leaves mesh unmutated and cleans fresh backup.
+        obj = _create_bmesh_object("Epic5AbortObj", lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=3, radius=1.0))
+        init_poly_count = len(obj.data.polygons)
+        sess = create_optimize_session(
+            bpy.context,
+            obj,
+            OptimizePipelineConfig(target_tris=120, keep_backup=True),
+        )
+        self.assertEqual(sess.step(), "running")
+        sess.abort()
+        self.assertEqual(len(obj.data.polygons), init_poly_count)
+        self.assertIsNone(obj.get("poly_gone_backup_name"))
+
+        # 2. SubprocessQEMJob isolated run works cleanly
+        import numpy as np
+        import tempfile
+
+        sub_obj = _create_bmesh_object("Epic5SubQEMObj", lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=5, radius=1.0))
+        pts = np.array([[v.co.x, v.co.y, v.co.z] for v in sub_obj.data.vertices], dtype=np.float64)
+        sub_obj.data.calc_loop_triangles()
+        tris = np.array([lt.vertices[:] for lt in sub_obj.data.loop_triangles], dtype=np.int32)
+        job = SubprocessQEMJob(pts, tris, target_tris=400, agg=5.0, preserve_border=True)
+        status = job.wait(timeout=15.0)
+        self.assertEqual(status, "done")
+        out_pts, out_tris = job.read_result()
+        self.assertGreater(len(out_pts), 0)
+        self.assertLessEqual(len(out_tris), 500)
+        job.cleanup()
+
+        # 3. Parent-first panel registration, DEFAULT_CLOSED child panels, and new preset JSON keys
+        for panel_cls in (
+            POLYGONE_PT_main,
+            POLYGONE_PT_diagnostics,
+            POLYGONE_PT_separator,
+            POLYGONE_PT_advanced,
+            POLYGONE_PT_overlay,
+            POLYGONE_PT_batch,
+        ):
+            self.assertTrue(hasattr(bpy.types, panel_cls.__name__))
+            if panel_cls is not POLYGONE_PT_main:
+                self.assertEqual(panel_cls.bl_parent_id, "POLYGONE_PT_main")
+                self.assertIn("DEFAULT_CLOSED", panel_cls.bl_options)
+
+        settings = bpy.context.scene.poly_gone
+        settings.separation_surface_type = "HARD_SURFACE"
+        settings.max_deviation_pct = 2.25
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_path = Path(tmpdir) / "epic5_preset.json"
+            export_settings_json(settings, p_path)
+            settings.separation_surface_type = "ORGANIC"
+            settings.max_deviation_pct = 5.0
+            import_settings_json(settings, p_path)
+            self.assertEqual(settings.separation_surface_type, "HARD_SURFACE")
+            self.assertAlmostEqual(settings.max_deviation_pct, 2.25, places=3)
+
+        self.assertFalse(get_progress_state().active)
+
+    def test_epic5_cold_audit_regressions(self) -> None:
+        from poly_gone.core.separate import (
+            SeparateConfig,
+            merge_separated_parts,
+            separate_mesh_object,
+        )
+        from poly_gone.pipeline.runner import OptimizePipelineConfig, run_optimize_pipeline
+
+        # 1. NaN and Inf (FLT_MAX-clamped) vertices on >200K ORGANIC funnel never crash or wipe mesh to 0 faces
+        nan_org = _create_bmesh_object(
+            "Epic5NaNOrg",
+            lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=8, radius=2.0),
+        )
+        nan_org.data.vertices[0].co.x = float("nan")
+        nan_org.data.vertices[1].co.x = float("inf")
+        nan_org.data.update()
+        nan_rep = run_optimize_pipeline(
+            bpy.context,
+            nan_org,
+            OptimizePipelineConfig(target_tris=4000, engine_mode="ORGANIC", keep_backup=False),
+        )
+        self.assertGreater(nan_rep.final_tris, 0)
+        self.assertGreater(len(nan_org.data.polygons), 0)
+
+        # 2. merge_separated_parts handles singular zero-scale transforms & >8 UV layers safely
+        uv_parts = []
+        for idx in range(5):
+            part = _create_bmesh_object(f"Epic5UVPart_{idx}", lambda bm: bmesh.ops.create_cube(bm, size=1.0))
+            part.data.uv_layers.new(name=f"UV_{idx}_A")
+            part.data.uv_layers.new(name=f"UV_{idx}_B")
+            if idx == 0:
+                part.scale = (0.0, 0.0, 0.0)
+            uv_parts.append(part)
+        bpy.context.view_layer.update()
+        merge_rep = merge_separated_parts(bpy.context, uv_parts, target_name="Epic5MergedUV8")
+        self.assertGreater(merge_rep.total_tris, 0)
+        self.assertEqual(len(merge_rep.uv_layer_names), 8)
+        self.assertTrue(any("8-UV-layer cap" in w for w in merge_rep.warnings))
+
+        # 3. Duplicated object creates its own owned backup & >49-char long names clean up prior split collections
+        long_name = "X" * 54
+        obj_a = _create_bmesh_object(long_name, lambda bm: bmesh.ops.create_cube(bm, size=1.0))
+        rep_a1 = separate_mesh_object(bpy.context, obj_a, SeparateConfig(separation_mode="AUTO"))
+        rep_a2 = separate_mesh_object(bpy.context, obj_a, SeparateConfig(separation_mode="AUTO"))
+        self.assertEqual(len(rep_a1.created_objects), 1)
+        self.assertEqual(len(rep_a2.created_objects), 1)
+        owned_cols = [c for c in bpy.data.collections if c.get("poly_gone_split_source") == obj_a.name]
+        self.assertEqual(len(owned_cols), 1)
+
+        obj_dup = obj_a.copy()
+        obj_dup.data = obj_a.data.copy()
+        bpy.context.scene.collection.objects.link(obj_dup)
+        rep_dup = separate_mesh_object(bpy.context, obj_dup, SeparateConfig(separation_mode="AUTO"))
+        self.assertNotEqual(rep_dup.backup_object_name, rep_a2.backup_object_name)
+
+
 def main() -> None:
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite(
@@ -1447,6 +1817,7 @@ def main() -> None:
             loader.loadTestsFromTestCase(TestPolyGonePhase2),
             loader.loadTestsFromTestCase(TestPolyGonePhase3),
             loader.loadTestsFromTestCase(TestPolyGonePhase4),
+            loader.loadTestsFromTestCase(TestPolyGonePhase5),
         ]
     )
     result = unittest.TextTestRunner(verbosity=2).run(suite)

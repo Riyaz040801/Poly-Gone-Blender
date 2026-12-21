@@ -10,10 +10,14 @@ import bmesh
 import bpy
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+import numpy as np
 
-from ..core._mesh_utils import bmesh_bbox_diag, recentered_bmesh
+from ..core._mesh_utils import recentered_bmesh
 from ..pipeline.runner import _get_owned_backup
 
+DEFAULT_MAX_OVERLAY_TRIS = 250_000
+_CAPPED_BVH_TRIS = 64_000
+_CAPPED_LINE_FEATURES = 100_000
 _COPLANAR_ANGLE_RAD = math.radians(2.0)
 _HEATMAP_ALPHA = 0.55
 _CREASE_COLOR = (0.15, 0.78, 1.0, 0.90)
@@ -83,10 +87,278 @@ def _tag_view3d_redraw(context: bpy.types.Context | None = None) -> None:
                 area.tag_redraw()
 
 
+def _extract_mesh_tris_numpy(mesh: bpy.types.Mesh) -> tuple[np.ndarray, np.ndarray]:
+    """Extract ``(verts_float32, tris_int32)`` from a Blender Mesh via foreach_get."""
+    n_verts = len(mesh.vertices)
+    if n_verts == 0 or len(mesh.polygons) == 0:
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
+
+    mesh.calc_loop_triangles()
+    n_tris = len(mesh.loop_triangles)
+    if n_tris == 0:
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
+
+    verts = np.empty(n_verts * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", verts)
+    tris = np.empty(n_tris * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get("vertices", tris)
+    return verts.reshape(-1, 3), tris.reshape(-1, 3)
+
+
+def _unpack_ref_proxy(
+    ref_proxy: Any,
+    backup_obj: bpy.types.Object | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Resolve ``ref_proxy`` (tuple/Mesh/Object) or ``backup_obj`` to ``(verts, tris)``."""
+    if ref_proxy is not None:
+        if isinstance(ref_proxy, tuple) and len(ref_proxy) == 2:
+            pts, tris = ref_proxy
+            return np.asarray(pts, dtype=np.float64), np.asarray(tris, dtype=np.int32)
+        if isinstance(ref_proxy, bpy.types.Object) and ref_proxy.type == "MESH" and ref_proxy.data is not None:
+            return _extract_mesh_tris_numpy(ref_proxy.data)
+        if isinstance(ref_proxy, bpy.types.Mesh):
+            return _extract_mesh_tris_numpy(ref_proxy)
+
+    if backup_obj is not None and backup_obj.type == "MESH" and backup_obj.data is not None:
+        return _extract_mesh_tris_numpy(backup_obj.data)
+    return None
+
+
+def _build_ref_bvh_and_diag(
+    backup_obj: bpy.types.Object | None,
+    shift: Vector,
+    scale: float,
+    max_overlay_tris: int = DEFAULT_MAX_OVERLAY_TRIS,
+    ref_proxy: Any = None,
+) -> tuple[BVHTree | None, float]:
+    """Build a capped BVHTree and bounding-box diagonal without loading huge reference BMeshes."""
+    if max_overlay_tris <= 0:
+        return None, 0.0
+
+    unpacked = _unpack_ref_proxy(ref_proxy, backup_obj)
+    if unpacked is None:
+        return None, 0.0
+
+    verts, tris = unpacked
+    n_verts = len(verts)
+    n_tris = len(tris)
+    if n_verts == 0 or n_tris == 0:
+        return None, 0.0
+
+    if n_tris > max_overlay_tris:
+        cap = min(int(max_overlay_tris), _CAPPED_BVH_TRIS)
+        idx = np.linspace(0, n_tris - 1, cap, dtype=np.int64)
+        tris = tris[idx]
+
+    # Drop triangles referencing invalid or non-finite vertices before BVHTree creation.
+    valid_idx = (tris >= 0).all(axis=1) & (tris < n_verts).all(axis=1)
+    if not valid_idx.all():
+        tris = tris[valid_idx]
+    if len(tris) == 0:
+        return None, 0.0
+
+    finite_verts = np.isfinite(verts).all(axis=1)
+    if not finite_verts.all():
+        tris = tris[finite_verts[tris].all(axis=1)]
+    if len(tris) == 0:
+        return None, 0.0
+
+    if len(tris) != n_tris or not finite_verts.all():
+        used = np.zeros(n_verts, dtype=bool)
+        used[tris.ravel()] = True
+        remap = np.empty(n_verts, dtype=np.int32)
+        remap[used] = np.arange(int(used.sum()), dtype=np.int32)
+        verts = verts[used]
+        tris = remap[tris]
+
+    pts_arr = verts.astype(np.float64, copy=False)
+    if shift.length > 0.0 or scale != 1.0:
+        shift_np = np.array((float(shift.x), float(shift.y), float(shift.z)), dtype=np.float64)
+        pts_arr = (pts_arr - shift_np) * float(scale)
+
+    min_co = pts_arr.min(axis=0)
+    max_co = pts_arr.max(axis=0)
+    diag = max(float(np.linalg.norm(max_co - min_co)), 1e-12)
+    bvh_eps = max(1e-9, diag * 1e-6)
+    ref_bvh = BVHTree.FromPolygons(
+        pts_arr.tolist(),
+        tris.tolist(),
+        all_triangles=True,
+        epsilon=bvh_eps,
+    )
+    return ref_bvh, diag
+
+
+def _cap_and_world_lines(
+    verts: np.ndarray,
+    edge_pairs: np.ndarray,
+    mat3: np.ndarray,
+    loc: np.ndarray,
+    max_lines: int,
+) -> tuple[tuple[float, float, float], ...]:
+    if len(edge_pairs) == 0 or max_lines <= 0:
+        return ()
+    if len(edge_pairs) > max_lines:
+        idx = np.linspace(0, len(edge_pairs) - 1, max_lines, dtype=np.int64)
+        edge_pairs = edge_pairs[idx]
+    flat_pts = verts[edge_pairs.reshape(-1)].astype(np.float64, copy=False)
+    world_pts = (flat_pts @ mat3.T) + loc
+    return tuple((float(p[0]), float(p[1]), float(p[2])) for p in world_pts)
+
+
+def _build_capped_numpy_overlay_data(
+    obj: bpy.types.Object,
+    mesh: bpy.types.Mesh,
+    world_mat: Any,
+    crease_angle_rad: float,
+    has_backup_ref: bool,
+    max_overlay_tris: int,
+) -> OverlayDisplayData:
+    """Fast BMesh-free capped overlay extraction for oversized target meshes (>250K tris)."""
+    n_verts = len(mesh.vertices)
+    n_edges = len(mesh.edges)
+    if n_verts == 0 or n_edges == 0 or max_overlay_tris <= 0:
+        return OverlayDisplayData(
+            object_name=obj.name,
+            crease_lines=(),
+            non_manifold_lines=(),
+            high_pole_points=(),
+            heatmap_tris=(),
+            heatmap_colors=(),
+            has_backup_ref=has_backup_ref,
+            max_drift_pct=0.0,
+        )
+
+    verts = np.empty(n_verts * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", verts)
+    verts = verts.reshape(-1, 3)
+    finite_verts = np.isfinite(verts).all(axis=1)
+
+    edge_verts = np.empty(n_edges * 2, dtype=np.int32)
+    mesh.edges.foreach_get("vertices", edge_verts)
+    edge_verts = edge_verts.reshape(-1, 2)
+    valid_edges = finite_verts[edge_verts].all(axis=1)
+
+    n_loops = len(mesh.loops)
+    n_polys = len(mesh.polygons)
+    if n_loops > 0:
+        loop_edges = np.empty(n_loops, dtype=np.int32)
+        mesh.loops.foreach_get("edge_index", loop_edges)
+        edge_link_counts = np.bincount(loop_edges, minlength=n_edges)
+    else:
+        loop_edges = np.empty(0, dtype=np.int32)
+        edge_link_counts = np.zeros(n_edges, dtype=np.int32)
+
+    non_manifold_mask = valid_edges & ((edge_link_counts == 0) | (edge_link_counts > 2))
+
+    seams = np.empty(n_edges, dtype=bool)
+    mesh.edges.foreach_get("use_seam", seams)
+
+    sharp_attr = mesh.attributes.get("sharp_edge")
+    if (
+        sharp_attr is not None
+        and sharp_attr.domain == "EDGE"
+        and sharp_attr.data_type == "BOOLEAN"
+        and len(sharp_attr.data) == n_edges
+    ):
+        sharp_flags = np.empty(n_edges, dtype=bool)
+        sharp_attr.data.foreach_get("value", sharp_flags)
+    else:
+        sharp_flags = np.zeros(n_edges, dtype=bool)
+
+    crease_mask = valid_edges & (edge_link_counts == 1) & seams
+    if n_polys > 0 and n_loops > 0:
+        two_edge_indices = np.flatnonzero(valid_edges & (edge_link_counts == 2))
+        if len(two_edge_indices) > 0:
+            edge_cap = min(int(max_overlay_tris), _CAPPED_LINE_FEATURES * 2)
+            if len(two_edge_indices) > edge_cap:
+                idx = np.linspace(0, len(two_edge_indices) - 1, edge_cap, dtype=np.int64)
+                two_edge_indices = two_edge_indices[idx]
+
+            check_mask = np.zeros(n_edges, dtype=bool)
+            check_mask[two_edge_indices] = True
+            two_loop_mask = check_mask[loop_edges]
+            if np.any(two_loop_mask):
+                loop_totals = np.empty(n_polys, dtype=np.int32)
+                mesh.polygons.foreach_get("loop_total", loop_totals)
+                poly_normals = np.empty(n_polys * 3, dtype=np.float32)
+                mesh.polygons.foreach_get("normal", poly_normals)
+                poly_normals = poly_normals.reshape(-1, 3)
+
+                loop_poly = np.repeat(np.arange(n_polys, dtype=np.int32), loop_totals)
+                le2 = loop_edges[two_loop_mask]
+                lp2 = loop_poly[two_loop_mask]
+                order = np.argsort(le2)
+                le2_s = le2[order]
+                lp2_s = lp2[order]
+                edges_2 = le2_s[0::2]
+                p0 = lp2_s[0::2]
+                p1 = lp2_s[1::2]
+                n0 = poly_normals[p0]
+                n1 = poly_normals[p1]
+                dots = np.clip(np.einsum("ij,ij->i", n0, n1), -1.0, 1.0)
+                valid_norm = ((n0 * n0).sum(axis=1) > 0.0) & ((n1 * n1).sum(axis=1) > 0.0)
+                cos_crease = math.cos(crease_angle_rad)
+                cos_coplanar = math.cos(_COPLANAR_ANGLE_RAD)
+                is_crease_2 = (
+                    (valid_norm & (dots <= cos_crease))
+                    | seams[edges_2]
+                    | (sharp_flags[edges_2] & valid_norm & (dots < cos_coplanar))
+                )
+                crease_mask[edges_2[is_crease_2]] = True
+
+    vert_valence = np.bincount(edge_verts.ravel(), minlength=n_verts)
+    boundary_verts = np.zeros(n_verts, dtype=bool)
+    bnd_edges = edge_verts[edge_link_counts == 1]
+    if len(bnd_edges) > 0:
+        boundary_verts[bnd_edges.ravel()] = True
+    pole_indices = np.flatnonzero(finite_verts & (vert_valence >= 6) & (~boundary_verts))
+
+    feature_cap = min(int(max_overlay_tris), _CAPPED_LINE_FEATURES)
+    mat3 = np.array(world_mat.to_3x3(), dtype=np.float64)
+    loc = np.array(world_mat.translation[:], dtype=np.float64)
+
+    crease_lines = _cap_and_world_lines(
+        verts,
+        edge_verts[crease_mask],
+        mat3,
+        loc,
+        feature_cap,
+    )
+    non_manifold_lines = _cap_and_world_lines(
+        verts,
+        edge_verts[non_manifold_mask],
+        mat3,
+        loc,
+        feature_cap,
+    )
+    if len(pole_indices) > feature_cap:
+        idx = np.linspace(0, len(pole_indices) - 1, feature_cap, dtype=np.int64)
+        pole_indices = pole_indices[idx]
+    if len(pole_indices) > 0:
+        pole_world = (verts[pole_indices].astype(np.float64, copy=False) @ mat3.T) + loc
+        high_pole_points = tuple((float(p[0]), float(p[1]), float(p[2])) for p in pole_world)
+    else:
+        high_pole_points = ()
+
+    return OverlayDisplayData(
+        object_name=obj.name,
+        crease_lines=crease_lines,
+        non_manifold_lines=non_manifold_lines,
+        high_pole_points=high_pole_points,
+        heatmap_tris=(),
+        heatmap_colors=(),
+        has_backup_ref=has_backup_ref,
+        max_drift_pct=0.0,
+    )
+
+
 def build_overlay_data(
     obj: bpy.types.Object,
     crease_angle_rad: float = math.radians(35.0),
     heatmap_max_pct: float = 2.0,
+    max_overlay_tris: int = DEFAULT_MAX_OVERLAY_TRIS,
+    ref_proxy: Any = None,
 ) -> OverlayDisplayData:
     """Extract world-space creases, defects, high poles, and backup drift heatmap for ``obj``."""
     if obj is None or obj.type != "MESH" or obj.data is None:
@@ -98,13 +370,38 @@ def build_overlay_data(
     world_mat = obj.matrix_world.copy()
     backup_obj = _get_owned_backup(obj)
     has_backup_ref = (
-        backup_obj is not None
-        and backup_obj.type == "MESH"
-        and backup_obj.data is not None
+        ref_proxy is not None
+        or (
+            backup_obj is not None
+            and backup_obj.type == "MESH"
+            and backup_obj.data is not None
+        )
     )
 
+    mesh = obj.data
+    safe_cap = int(max_overlay_tris)
+    if safe_cap <= 0 or len(mesh.polygons) > safe_cap:
+        return _build_capped_numpy_overlay_data(
+            obj,
+            mesh,
+            world_mat,
+            crease_angle_rad=crease_angle_rad,
+            has_backup_ref=has_backup_ref,
+            max_overlay_tris=safe_cap,
+        )
+    if len(mesh.polygons) > 0:
+        mesh.calc_loop_triangles()
+        if len(mesh.loop_triangles) > safe_cap:
+            return _build_capped_numpy_overlay_data(
+                obj,
+                mesh,
+                world_mat,
+                crease_angle_rad=crease_angle_rad,
+                has_backup_ref=has_backup_ref,
+                max_overlay_tris=safe_cap,
+            )
+
     bm = bmesh.new()
-    ref_bm: bmesh.types.BMesh | None = None
     try:
         bm.from_mesh(obj.data)
         bad_verts = [
@@ -165,28 +462,15 @@ def build_overlay_data(
                 ):
                     high_pole_points.append(_to_world(vert.co))
 
-            if has_backup_ref and backup_obj is not None and bm.faces and bm.verts:
-                ref_bm = bmesh.new()
-                ref_bm.from_mesh(backup_obj.data)
-                bad_ref = [
-                    rv
-                    for rv in ref_bm.verts
-                    if not (math.isfinite(rv.co.x) and math.isfinite(rv.co.y) and math.isfinite(rv.co.z))
-                ]
-                if bad_ref:
-                    bmesh.ops.delete(ref_bm, geom=bad_ref, context="VERTS")
-                if ref_bm.faces and ref_bm.verts:
-                    if shift.length > 0.0 or scale != 1.0:
-                        for rv in ref_bm.verts:
-                            rv.co = (rv.co - shift) * scale
-                    ref_bm.verts.ensure_lookup_table()
-                    ref_bm.faces.ensure_lookup_table()
-                    ref_bm.normal_update()
-
-                    diag = max(bmesh_bbox_diag(ref_bm), 1e-12)
-                    bvh_eps = max(1e-9, diag * 1e-6)
-                    ref_bvh = BVHTree.FromBMesh(ref_bm, epsilon=bvh_eps)
-
+            if has_backup_ref and bm.faces and bm.verts:
+                ref_bvh, diag = _build_ref_bvh_and_diag(
+                    backup_obj,
+                    shift=shift,
+                    scale=scale,
+                    max_overlay_tris=safe_cap,
+                    ref_proxy=ref_proxy,
+                )
+                if ref_bvh is not None and diag > 0.0:
                     safe_max_pct = _safe_heatmap_max_pct(heatmap_max_pct)
                     vert_colors: dict[int, tuple[float, float, float, float]] = {}
                     for vert in bm.verts:
@@ -231,8 +515,6 @@ def build_overlay_data(
             max_drift_pct=max_drift_pct,
         )
     finally:
-        if ref_bm is not None:
-            ref_bm.free()
         bm.free()
 
 
@@ -381,6 +663,8 @@ class OverlayManager:
         show_creases: bool = True,
         show_defects: bool = True,
         show_heatmap: bool = True,
+        max_overlay_tris: int = DEFAULT_MAX_OVERLAY_TRIS,
+        ref_proxy: Any = None,
     ) -> OverlayDisplayData | None:
         """Enable the viewport overlay for ``obj`` and cache its display buffers."""
         cls._crease_angle_rad = float(crease_angle_rad)
@@ -400,6 +684,8 @@ class OverlayManager:
                 target,
                 crease_angle_rad=cls._crease_angle_rad,
                 heatmap_max_pct=cls._heatmap_max_pct,
+                max_overlay_tris=max_overlay_tris,
+                ref_proxy=ref_proxy,
             )
         else:
             cls._cached_data = None
@@ -418,6 +704,8 @@ class OverlayManager:
         show_creases: bool | None = None,
         show_defects: bool | None = None,
         show_heatmap: bool | None = None,
+        max_overlay_tris: int = DEFAULT_MAX_OVERLAY_TRIS,
+        ref_proxy: Any = None,
     ) -> OverlayDisplayData | None:
         """Rebuild cached overlay geometry for ``obj`` (or active/cached object)."""
         if crease_angle_rad is not None:
@@ -443,6 +731,8 @@ class OverlayManager:
                 target,
                 crease_angle_rad=cls._crease_angle_rad,
                 heatmap_max_pct=cls._heatmap_max_pct,
+                max_overlay_tris=max_overlay_tris,
+                ref_proxy=ref_proxy,
             )
         else:
             cls._cached_data = None

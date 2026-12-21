@@ -28,12 +28,13 @@ class RepairConfig:
 
     weld_distance: float = 0.0  # 0.0 -> auto-scale from bounding box diagonal
     purge_debris_islands: bool = True
-    min_island_tris: int = 16
-    min_island_area_ratio: float = 0.002
+    min_island_tris: int = 4
+    min_island_area_ratio: float = 1e-4
     fill_small_holes: bool = True
     max_hole_sides: int = 4  # Tiny pinhole patch by default; force_watertight bumps to 4096
-    use_manifold_boolean_union: bool = True
+    use_manifold_boolean_union: bool = False
     force_watertight: bool = False
+    skip_open_cut_fill: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,9 +211,9 @@ def repair_bmesh(bm: bmesh.types.BMesh, config: RepairConfig | None = None) -> R
             removed_degen += len(post_weld_degen)
             bmesh.ops.delete(bm, geom=post_weld_degen, context="FACES")
 
-        # 3. Purge tiny floating debris islands (never deleting the largest island).
+        # 3. Purge tiny floating debris islands (never deleting the largest island or open-cut parts).
         purged_debris_faces = 0
-        if cfg.purge_debris_islands and len(bm.faces) > 1:
+        if cfg.purge_debris_islands and not cfg.skip_open_cut_fill and len(bm.faces) > 1:
             islands = collect_face_islands(bm)
             if len(islands) > 1:
                 island_areas = [sum(f.calc_area() for f in comp) for comp in islands]
@@ -249,7 +250,7 @@ def repair_bmesh(bm: bmesh.types.BMesh, config: RepairConfig | None = None) -> R
 
         # 6. Fill boundary holes (tiny pinholes by default; up to 4096 edges when force_watertight=True).
         filled_holes = 0
-        if (cfg.fill_small_holes or cfg.force_watertight) and bm.edges:
+        if not cfg.skip_open_cut_fill and (cfg.fill_small_holes or cfg.force_watertight) and bm.edges:
             boundary_edges = [e for e in bm.edges if len(e.link_faces) == 1]
             if boundary_edges:
                 before_faces = len(bm.faces)
@@ -261,7 +262,7 @@ def repair_bmesh(bm: bmesh.types.BMesh, config: RepairConfig | None = None) -> R
 
         # 7. Optional Manifold boolean union across multiple closed shells / forced watertight pass.
         manifold_repaired = False
-        if cfg.use_manifold_boolean_union:
+        if not cfg.skip_open_cut_fill and (cfg.use_manifold_boolean_union or cfg.force_watertight):
             islands_now = collect_face_islands(bm)
             nm_now = count_non_manifold_edges(bm)
             if cfg.force_watertight or len(islands_now) > 1 or nm_now > 0:

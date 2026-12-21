@@ -7,11 +7,18 @@ from bpy.app.handlers import persistent
 
 from . import operators, panels, properties
 from .overlay import OverlayManager
+from .progress import (
+    cancel_active_progress,
+    register_progress_handlers,
+    unregister_progress_handlers,
+)
 
 
 @persistent
 def _on_load_pre(_filepath: str) -> None:
-    """Clear cached viewport overlay geometry before loading another blend file."""
+    """Clear active progress/workers and cached viewport overlay before loading another blend."""
+    operators.abort_active_modal_operator()
+    cancel_active_progress()
     OverlayManager.disable()
 
 
@@ -37,22 +44,27 @@ def _on_load_post(_filepath: str) -> None:
 
 
 def register() -> None:
-    """Register UI property groups, operators, panels, and file-load handlers."""
+    """Register UI property groups, operators, panels, and lifecycle handlers."""
     properties.register()
     operators.register()
     panels.register()
+    # Register ui._on_load_pre before progress handler so modal session.abort() runs while ProgressState is intact.
     if _on_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_on_load_pre)
+    register_progress_handlers()
     if _on_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load_post)
 
 
 def unregister() -> None:
-    """Unregister file-load handlers, overlay, panels, operators, and property groups."""
+    """Unregister lifecycle handlers, progress HUD, overlay, panels, operators, and properties."""
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
     if _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)
+    operators.abort_active_modal_operator()
+    cancel_active_progress()
+    unregister_progress_handlers()
     OverlayManager.disable()
     panels.unregister()
     operators.unregister()

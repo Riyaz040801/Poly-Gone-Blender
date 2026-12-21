@@ -47,7 +47,7 @@ class PolyGoneAuditResult(PropertyGroup):
 
 
 class PolyGoneOptimizeResult(PropertyGroup):
-    """Stores the most recent Phase 2 optimization summary for display in the N-Panel."""
+    """Stores the most recent optimization summary for display in the N-Panel."""
 
     has_result: BoolProperty(default=False)
     object_name: StringProperty(default="")
@@ -61,6 +61,12 @@ class PolyGoneOptimizeResult(PropertyGroup):
     max_error_pct: FloatProperty(default=0.0, min=0.0)
     engine_used: StringProperty(default="")
     backend_used: StringProperty(default="")
+    quad_ratio: FloatProperty(default=0.0, subtype="PERCENTAGE", min=0.0, max=100.0)
+    hard_surface_pct: FloatProperty(default=0.0, subtype="PERCENTAGE", min=0.0, max=100.0)
+    coarse_funnel_used: BoolProperty(default=False)
+    proxy_ref_tris: IntProperty(default=0, min=0)
+    warnings_text: StringProperty(default="")
+    summary_text: StringProperty(default="")
 
 
 class PolyGoneBatchResult(PropertyGroup):
@@ -71,9 +77,15 @@ class PolyGoneBatchResult(PropertyGroup):
     succeeded: IntProperty(default=0)
     skipped: IntProperty(default=0)
     failed: IntProperty(default=0)
+    failed_count: IntProperty(default=0)
     total_initial_tris: IntProperty(default=0)
     total_final_tris: IntProperty(default=0)
+    initial_tris: IntProperty(default=0)
+    final_tris: IntProperty(default=0)
+    budget_allocation_mode: StringProperty(default="TOTAL_BUDGET")
     error_summary: StringProperty(default="")
+    warnings_text: StringProperty(default="")
+    summary_text: StringProperty(default="")
 
 
 def _on_preset_update(settings: "PolyGoneSettings", _context: bpy.types.Context) -> None:
@@ -118,7 +130,7 @@ def _on_crease_angle_update(settings: "PolyGoneSettings", context: bpy.types.Con
 
 
 class PolyGoneSettings(PropertyGroup):
-    """User-facing settings for Poly Gone N-Panel (Simple & Advanced modes)."""
+    """User-facing settings for Poly Gone N-Panel and optimization pipeline."""
 
     ui_mode: EnumProperty(
         name="UI Mode",
@@ -143,17 +155,34 @@ class PolyGoneSettings(PropertyGroup):
         ],
         default="HYBRID_AUTO",
     )
+    budget_input_mode: EnumProperty(
+        name="Budget Mode",
+        description="Specify triangle budget as an absolute count or a ratio of source triangles",
+        items=[
+            ("TRIS", "Tris", "Absolute target triangle count"),
+            ("RATIO", "Ratio %", "Target percentage of source triangles"),
+        ],
+        default="TRIS",
+    )
     target_tris: IntProperty(
         name="Target Triangles",
-        description="Strict triangle budget for optimization output",
+        description="Target triangle budget for optimization output",
         default=10000,
         min=12,
         soft_max=500000,
     )
+    target_ratio: FloatProperty(
+        name="Target Ratio",
+        description="Target triangle fraction relative to the source mesh",
+        min=0.01,
+        max=1.0,
+        default=0.5,
+        subtype="FACTOR",
+    )
     strict_budget: BoolProperty(
         name="Strict Budget",
-        description="Relax feature locks if needed to strictly meet target triangle budget",
-        default=True,
+        description="Relax minor feature locks if needed to strictly meet target triangle budget",
+        default=False,
     )
     crease_angle: FloatProperty(
         name="Crease Angle",
@@ -164,37 +193,109 @@ class PolyGoneSettings(PropertyGroup):
         subtype="ANGLE",
         update=_on_crease_angle_update,
     )
+    coplanar_angle: FloatProperty(
+        name="Coplanar Angle",
+        description="Maximum dihedral angle for dissolving flat coplanar interior edges",
+        default=math.radians(1.5),
+        min=0.0,
+        max=math.radians(45.0),
+        subtype="ANGLE",
+    )
     dissolve_coplanar: BoolProperty(
         name="Dissolve Coplanar",
-        description="Merge redundant coplanar triangles before simplifying",
+        description="Merge redundant coplanar interior edges after simplification",
         default=True,
     )
     cull_internals: BoolProperty(
         name="Cull Hidden Internals",
-        description="Strip completely occluded interior geometry before optimizing",
+        description="Strip completely occluded interior islands before optimizing",
         default=True,
+    )
+    cull_interior_faces: BoolProperty(
+        name="Cull Interior Faces",
+        description="Also cull individual occluded faces (off by default to protect overlapping seams)",
+        default=False,
     )
     heal_non_manifold: BoolProperty(
         name="Heal Non-Manifold",
-        description="Purge loose debris and repair non-manifold/open cracks before remeshing",
+        description="Clean loose debris and repair non-manifold edges before remeshing",
         default=True,
     )
     force_watertight: BoolProperty(
         name="Force Watertight",
-        description="Force manifold3d solid repair even on meshes with open boundaries",
+        description="Force manifold3d solid union/repair even on multi-island or open meshes",
         default=False,
     )
     lock_features: BoolProperty(
         name="Lock Features",
-        description="Preserve sharp crease edges and boundaries during simplification",
+        description="Preserve sharp crease edges, seams, materials, and boundaries during simplification",
+        default=True,
+    )
+    lock_circular_holes: BoolProperty(
+        name="Lock Circular Holes",
+        description="Protect circular cutout boundary loops during hard-surface decimation",
+        default=True,
+    )
+    join_quads: BoolProperty(
+        name="Join Quads",
+        description="Join coplanar triangle pairs into clean quads after simplification",
         default=True,
     )
     aggressiveness: FloatProperty(
         name="Aggressiveness",
-        description="Simplification aggressiveness (higher allows more geometry collapse)",
-        default=7.0,
+        description="Simplification aggressiveness (lower preserves silhouette and fine bevels)",
+        default=3.0,
         min=0.0,
         max=10.0,
+    )
+    max_deviation_pct: FloatProperty(
+        name="Max Deviation %",
+        description="Maximum allowed Hausdorff surface drift percentage before rolling back",
+        min=0.05,
+        max=25.0,
+        default=1.5,
+        subtype="PERCENTAGE",
+    )
+    coarse_to_fine_enabled: BoolProperty(
+        name="Coarse-to-Fine Funnel",
+        description="Use progressive multi-stage coarse-to-fine reduction on dense meshes (>200K tris)",
+        default=True,
+    )
+    large_mesh_threshold_tris: IntProperty(
+        name="Large Mesh Threshold",
+        description="Triangle threshold above which Optimize prompts for separation or coarse-to-fine",
+        min=50_000,
+        max=10_000_000,
+        default=500_000,
+    )
+    separation_surface_type: EnumProperty(
+        name="Surface Profile",
+        description="Surface classification profile used when separating a mesh into parts",
+        items=[
+            ("AUTO_DETECT", "Auto-Detect", "Classify zones automatically into Hard-Surface and Organic"),
+            ("HARD_SURFACE", "Hard-Surface", "Treat parts as hard-surface and allow spatial chunking"),
+            ("ORGANIC", "Organic", "Keep smooth organic islands intact for QuadriFlow"),
+        ],
+        default="AUTO_DETECT",
+    )
+    separation_mode: EnumProperty(
+        name="Separation Mode",
+        description="Strategy used to split the active mesh into organized sub-collections",
+        items=[
+            ("AUTO", "Auto", "Loose parts, surface-zone splitting, and large hard-surface chunking"),
+            ("BY_LOOSE_PARTS", "Loose Parts", "Separate disconnected mesh islands"),
+            ("BY_SURFACE_ZONE", "Surface Zones", "Split mixed shells into Hard-Surface and Organic zones"),
+            ("BY_MATERIAL", "By Material", "Split faces by assigned material slot"),
+            ("SPATIAL_CHUNKS", "Spatial Chunks", "Bisect dense geometry along bounding-box axes"),
+        ],
+        default="AUTO",
+    )
+    max_chunk_tris: IntProperty(
+        name="Max Chunk Tris",
+        description="Maximum triangles per hard-surface part before spatial chunk bisection",
+        min=10_000,
+        max=2_000_000,
+        default=250_000,
     )
     symmetry_x: BoolProperty(name="X", description="Enforce X symmetry", default=False)
     symmetry_y: BoolProperty(name="Y", description="Enforce Y symmetry", default=False)
@@ -250,6 +351,20 @@ class PolyGoneSettings(PropertyGroup):
         name="Collection",
         description="Collection containing mesh objects to optimize or restore",
         type=bpy.types.Collection,
+    )
+    batch_budget_mode: EnumProperty(
+        name="Batch Budget Mode",
+        description="How the target triangle budget is applied across batch objects",
+        items=[
+            ("TOTAL_BUDGET", "Total Budget", "Split target budget proportionally across all parts"),
+            ("PER_OBJECT", "Per Object", "Apply target budget independently to each object"),
+        ],
+        default="TOTAL_BUDGET",
+    )
+    batch_honor_engine_override: BoolProperty(
+        name="Honor Part Engine Overrides",
+        description="Respect per-part Hard-Surface / Organic tags set by Mesh Separator",
+        default=True,
     )
 
 

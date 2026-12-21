@@ -1,16 +1,81 @@
-"""3D Viewport N-Panel for Poly Gone."""
+"""3D Viewport N-Panel hierarchy for Poly Gone."""
 
 from __future__ import annotations
 
 import bpy
 from bpy.types import Panel
+import numpy as np
 
-from ..pipeline.runner import BACKUP_PROP_KEY
+from ..pipeline.runner import (
+    BACKUP_PROP_KEY,
+    ENGINE_OVERRIDE_PROP_KEY,
+    SPLIT_COLLECTION_PROP_KEY,
+    SPLIT_SOURCE_PROP_KEY,
+)
 from .overlay import OverlayManager
+from .progress import get_progress_state
+
+_ENGINE_LABELS = {
+    "HYBRID_AUTO": "Hybrid Auto",
+    "HARD_SURFACE": "Hard-Surface",
+    "ORGANIC": "Organic Quad",
+}
+
+
+def _fmt_compact_count(count: int) -> str:
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.2f}M"
+    if count >= 10_000:
+        return f"{count / 1_000:.1f}K"
+    return f"{count:,}"
+
+
+def _read_mesh_tri_count_readonly(mesh: bpy.types.Mesh) -> int:
+    """Read triangle count safely inside Panel.draw() without mutating mesh caches."""
+    loop_tris = getattr(mesh, "loop_triangles", None)
+    if loop_tris is not None and len(loop_tris) > 0:
+        return len(loop_tris)
+    polys = getattr(mesh, "polygons", None)
+    if polys is None or len(polys) == 0:
+        return 0
+    n_p = len(polys)
+    if hasattr(polys, "foreach_get"):
+        totals = np.empty(n_p, dtype=np.int32)
+        polys.foreach_get("loop_total", totals)
+        return int(np.maximum(1, totals - 2).sum())
+    return sum(max(1, len(getattr(p, "vertices", ())) - 2) for p in polys)
+
+
+def _draw_kv_row(
+    layout: bpy.types.UILayout,
+    key: str,
+    value: str,
+    factor: float = 0.48,
+    icon: str = "NONE",
+) -> None:
+    split = layout.split(factor=factor, align=True)
+    left = split.row(align=True)
+    left.label(text=key)
+    right = split.row(align=True)
+    right.alignment = "RIGHT"
+    if icon != "NONE":
+        right.label(text=value, icon=icon)
+    else:
+        right.label(text=value)
+
+
+def _has_restore_target(obj: bpy.types.Object | None) -> bool:
+    if obj is None or obj.type != "MESH":
+        return False
+    return bool(
+        obj.get(BACKUP_PROP_KEY)
+        or obj.get(SPLIT_COLLECTION_PROP_KEY)
+        or obj.get(SPLIT_SOURCE_PROP_KEY)
+    )
 
 
 class POLYGONE_PT_main(Panel):
-    """Main Poly Gone N-Panel inside the 3D Viewport."""
+    """Overview and primary actions N-Panel for Poly Gone."""
 
     bl_label = "Poly Gone"
     bl_idname = "POLYGONE_PT_main"
@@ -23,127 +88,328 @@ class POLYGONE_PT_main(Panel):
         settings = context.scene.poly_gone
         audit = context.scene.poly_gone_audit
         opt = context.scene.poly_gone_opt
-        batch = context.scene.poly_gone_batch
+        obj = context.active_object
+        mesh_obj = obj if (obj is not None and obj.type == "MESH" and obj.data is not None) else None
+        progress = get_progress_state().snapshot()
+
+        if progress.active:
+            prog_box = layout.box()
+            prog_box.label(text=progress.title or "Poly Gone — Processing...", icon="TIME")
+            if progress.stage_total > 1 and progress.stage_index > 0:
+                stage_txt = f"Stage {progress.stage_index}/{progress.stage_total}: {progress.stage_label}"
+            else:
+                stage_txt = progress.stage_label or "Working..."
+            if progress.detail:
+                stage_txt = f"{stage_txt} — {progress.detail}"
+            prog_box.label(text=stage_txt)
+            pct = int(round(max(0.0, min(1.0, progress.fraction)) * 100.0))
+            _draw_kv_row(
+                prog_box,
+                f"{pct}% ({progress.elapsed_sec:.1f}s)",
+                "ESC to cancel",
+                factor=0.52,
+                icon="CANCEL",
+            )
+
+        # Active Mesh Status Card
+        card = layout.box()
+        if mesh_obj is None:
+            card.label(text="No Active Mesh Selected", icon="OBJECT_DATAMODE")
+            tri_count = 0
+        else:
+            override = str(mesh_obj.get(ENGINE_OVERRIDE_PROP_KEY, "") or "").upper()
+            eff_mode = override if override in _ENGINE_LABELS else settings.engine_mode
+            badge = _ENGINE_LABELS.get(eff_mode, eff_mode)
+            header = card.split(factor=0.62, align=True)
+            header.label(text=mesh_obj.name, icon="MESH_DATA")
+            badge_row = header.row(align=True)
+            badge_row.alignment = "RIGHT"
+            badge_row.label(text=badge)
+
+            tri_count = _read_mesh_tri_count_readonly(mesh_obj.data)
+            is_heavy = tri_count > settings.large_mesh_threshold_tris
+            _draw_kv_row(
+                card,
+                "Triangles:",
+                f"{tri_count:,}",
+                factor=0.48,
+                icon="ERROR" if is_heavy else "NONE",
+            )
+
+            if audit.has_result and audit.object_name == mesh_obj.name:
+                topo_val = f"N-Gons: {audit.ngon_faces} | NM: {audit.non_manifold_edges}"
+            else:
+                topo_val = f"Faces: {len(mesh_obj.data.polygons):,} | Verts: {len(mesh_obj.data.vertices):,}"
+            _draw_kv_row(card, "Topology:", topo_val, factor=0.40)
+
+            if opt.has_result:
+                res_val = opt.summary_text or (
+                    f"{_fmt_compact_count(opt.initial_tris)} -> {_fmt_compact_count(opt.final_tris)} "
+                    f"| Dev: {opt.max_error_pct:.2f}%"
+                )
+                if opt.object_name != mesh_obj.name:
+                    res_val = f"[{opt.object_name}] {res_val}"
+                _draw_kv_row(
+                    card,
+                    "Last Result:",
+                    res_val,
+                    factor=0.38,
+                    icon="CHECKMARK" if opt.budget_met else "INFO",
+                )
+
+            if is_heavy:
+                warn_box = layout.box()
+                warn_box.alert = True
+                warn_box.label(
+                    text=(
+                        f"Heavy mesh ({_fmt_compact_count(tri_count)} tris > "
+                        f"{_fmt_compact_count(settings.large_mesh_threshold_tris)})"
+                    ),
+                    icon="ERROR",
+                )
+                warn_box.label(text="Separate parts or use Coarse-to-Fine.")
+                sep_row = warn_box.row(align=True)
+                sep_row.enabled = not progress.active
+                sep_row.operator(
+                    "poly_gone.separate_mesh",
+                    text="Separate Mesh into Parts",
+                    icon="OUTLINER_COLLECTION",
+                )
+
+        # Target & Preset Strip
+        setup_box = layout.box()
+        setup_box.enabled = not progress.active
+        setup_box.prop(settings, "preset")
+
+        mode_row = setup_box.row(align=True)
+        mode_row.prop(settings, "budget_input_mode", expand=True)
+
+        if settings.budget_input_mode == "TRIS":
+            setup_box.prop(settings, "target_tris")
+        else:
+            setup_box.prop(settings, "target_ratio")
+            if mesh_obj is not None and tri_count > 0:
+                est_target = max(12, int(round(tri_count * settings.target_ratio)))
+                _draw_kv_row(setup_box, "Resolved Target:", f"~{est_target:,} tris", factor=0.52)
+
+        setup_box.prop(settings, "engine_mode")
+
+        # Primary CTA Row
+        cta_row = layout.row(align=True)
+        cta_row.scale_y = 1.4
+        cta_row.enabled = not progress.active
+        cta_row.operator("poly_gone.audit_mesh", text="Audit", icon="VIEWZOOM")
+        cta_row.operator("poly_gone.optimize_budget", text="Optimize", icon="MOD_DECIM")
+
+        if _has_restore_target(mesh_obj):
+            rb_row = layout.row(align=True)
+            rb_row.enabled = not progress.active
+            rb_row.operator("poly_gone.restore_backup", text="Restore Original", icon="LOOP_BACK")
+
+
+class POLYGONE_PT_diagnostics(Panel):
+    """Collapsible topology diagnostics sub-panel."""
+
+    bl_label = "Diagnostics"
+    bl_idname = "POLYGONE_PT_diagnostics"
+    bl_parent_id = "POLYGONE_PT_main"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Poly Gone"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        audit = context.scene.poly_gone_audit
+        opt = context.scene.poly_gone_opt
         obj = context.active_object
 
-        # Top mode switcher (Simple vs Advanced)
-        row = layout.row(align=True)
-        row.prop(settings, "ui_mode", expand=True)
-
-        # 1. Mesh Diagnostic Audit
-        audit_box = layout.box()
-        header = audit_box.row()
-        header.label(text="1. Mesh Audit", icon="VIEWZOOM")
-        audit_box.operator("poly_gone.audit_mesh", text="Audit Active Mesh", icon="MESH_DATA")
+        if not audit.has_result and not opt.has_result:
+            layout.label(text="Run Audit or Optimize for metrics.", icon="INFO")
+            return
 
         if audit.has_result:
             stale = obj is None or obj.name != audit.object_name
-            score_row = audit_box.row()
             score_label = f"Health: {audit.health_score}/100 ({audit.recommended_mode})"
             if stale:
-                score_label = f"[{audit.object_name}] " + score_label
-            score_row.label(text=score_label, icon="CHECKMARK" if audit.health_score >= 75 else "ERROR")
+                score_label = f"[{audit.object_name}] {score_label}"
+            layout.label(
+                text=score_label,
+                icon="CHECKMARK" if audit.health_score >= 75 else "ERROR",
+            )
 
-            col = audit_box.column(align=True)
-            col.label(text=f"Tris: {audit.tri_count:,} | Faces: {audit.face_count:,} | Quads: {audit.quad_ratio:.1f}%")
-            col.label(text=f"Non-Manifold: {audit.non_manifold_edges} | Islands: {audit.island_count} | Poles (6+): {audit.high_poles}")
-            col.label(text=f"Coplanar Bloat Edges: {audit.coplanar_redundant_edges} | Hidden Interior: ~{audit.estimated_occluded_pct:.1f}%")
+        grid = layout.box()
+        if audit.has_result:
+            _draw_kv_row(grid, "Islands:", f"{audit.island_count:,}", factor=0.52)
+            _draw_kv_row(grid, "Non-Manifold:", f"{audit.non_manifold_edges:,}", factor=0.52)
+            _draw_kv_row(grid, "Open Borders:", f"{audit.boundary_edges:,}", factor=0.52)
+            _draw_kv_row(grid, "Degenerate Faces:", f"{audit.degenerate_faces:,}", factor=0.52)
+            _draw_kv_row(grid, "Poles (5 / 6+):", f"{audit.e_poles:,} / {audit.high_poles:,}", factor=0.52)
+            _draw_kv_row(grid, "Occluded Est.:", f"~{audit.estimated_occluded_pct:.1f}%", factor=0.52)
 
-        # 2. Optimization Configuration
-        opt_box = layout.box()
-        opt_box.label(text="2. Optimization Setup", icon="MOD_REMESH")
-        if settings.ui_mode == "SIMPLE":
-            opt_box.prop(settings, "preset")
-            opt_box.prop(settings, "target_tris")
-            opt_box.prop(settings, "strict_budget")
-        else:
-            opt_box.prop(settings, "preset")
-            preset_io_row = opt_box.row(align=True)
-            preset_io_row.operator("poly_gone.export_preset", text="Export Preset JSON", icon="EXPORT")
-            preset_io_row.operator("poly_gone.import_preset", text="Import Preset JSON", icon="IMPORT")
-            opt_box.prop(settings, "target_tris")
-            opt_box.prop(settings, "strict_budget")
-            opt_box.prop(settings, "crease_angle")
-            opt_box.prop(settings, "aggressiveness")
-            opt_box.prop(settings, "lock_features")
-            opt_box.prop(settings, "dissolve_coplanar")
-            opt_box.prop(settings, "heal_non_manifold")
-            opt_box.prop(settings, "force_watertight")
-            opt_box.prop(settings, "cull_internals")
-            p3_box = opt_box.box()
-            p3_box.label(text="Engine & Symmetry", icon="MOD_MIRROR")
-            p3_box.prop(settings, "engine_mode")
-            sym_row = p3_box.row(align=True)
-            sym_row.label(text="Symmetry:")
-            sym_row.prop(settings, "symmetry_x", toggle=True)
-            sym_row.prop(settings, "symmetry_y", toggle=True)
-            sym_row.prop(settings, "symmetry_z", toggle=True)
+        if opt.has_result:
+            hs_pct = opt.hard_surface_pct
+            org_pct = max(0.0, 100.0 - hs_pct)
+            _draw_kv_row(grid, "Hard / Organic:", f"{hs_pct:.0f}% / {org_pct:.0f}%", factor=0.52)
+            _draw_kv_row(grid, "Quad %:", f"{opt.quad_ratio:.1f}%", factor=0.52)
+            _draw_kv_row(
+                grid,
+                "Hausdorff Max / Mean:",
+                f"{opt.max_error_pct:.2f}% / {opt.mean_error_pct:.2f}%",
+                factor=0.54,
+            )
+            _draw_kv_row(
+                grid,
+                "Backend Used:",
+                opt.backend_used or opt.engine_used or "N/A",
+                factor=0.48,
+            )
+            _draw_kv_row(
+                grid,
+                "Funnel Used:",
+                "Yes" if opt.coarse_funnel_used else "No",
+                factor=0.52,
+            )
+        elif audit.has_result:
+            _draw_kv_row(grid, "Quad %:", f"{audit.quad_ratio:.1f}%", factor=0.52)
+            _draw_kv_row(grid, "Sharp / Coplanar:", f"{audit.sharp_edges:,} / {audit.coplanar_redundant_edges:,}", factor=0.52)
 
-        guide_row = opt_box.row(align=True)
+
+class POLYGONE_PT_separator(Panel):
+    """Collapsible large-mesh separator and part-merging sub-panel."""
+
+    bl_label = "Mesh Separator"
+    bl_idname = "POLYGONE_PT_separator"
+    bl_parent_id = "POLYGONE_PT_main"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Poly Gone"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        settings = context.scene.poly_gone
+        progress = get_progress_state().snapshot()
+        layout.enabled = not progress.active
+
+        layout.label(text="Surface Profile:")
+        surf_row = layout.row(align=True)
+        surf_row.prop(settings, "separation_surface_type", expand=True)
+
+        props_col = layout.column(align=True)
+        props_col.use_property_split = True
+        props_col.use_property_decorate = False
+        props_col.prop(settings, "large_mesh_threshold_tris")
+        props_col.prop(settings, "separation_mode")
+        props_col.prop(settings, "max_chunk_tris")
+
+        note_box = layout.box()
+        note_box.label(text="Separation Accuracy Note:", icon="INFO")
+        note_box.label(text="Separated parts do not share seams")
+        note_box.label(text="or cross-part occlusion during remesh.")
+
+        btn_col = layout.column(align=True)
+        btn_col.operator(
+            "poly_gone.separate_mesh",
+            text="Separate into Sub-Collections",
+            icon="OUTLINER_COLLECTION",
+        )
+        btn_col.operator(
+            "poly_gone.merge_parts",
+            text="Merge Optimized Parts",
+            icon="AUTOMERGE_ON",
+        )
+
+
+class POLYGONE_PT_advanced(Panel):
+    """Collapsible advanced solver, feature, symmetry, and preset I/O sub-panel."""
+
+    bl_label = "Advanced Settings"
+    bl_idname = "POLYGONE_PT_advanced"
+    bl_parent_id = "POLYGONE_PT_main"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Poly Gone"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        layout.enabled = not get_progress_state().active
+        settings = context.scene.poly_gone
+        obj = context.active_object
+        progress = get_progress_state().snapshot()
+        layout.enabled = not progress.active
+
+        pipe_box = layout.box()
+        pipe_box.use_property_split = False
+        pipe_box.label(text="Pipeline & Structure", icon="MOD_REMESH")
+        pipe_col = pipe_box.column(align=True)
+        pipe_col.prop(settings, "heal_non_manifold")
+        pipe_col.prop(settings, "force_watertight")
+        pipe_col.prop(settings, "cull_internals")
+        pipe_col.prop(settings, "cull_interior_faces")
+        pipe_col.prop(settings, "coarse_to_fine_enabled")
+        pipe_col.prop(settings, "lock_features")
+        pipe_col.prop(settings, "lock_circular_holes")
+        pipe_col.prop(settings, "dissolve_coplanar")
+        pipe_col.prop(settings, "join_quads")
+        pipe_col.prop(settings, "strict_budget")
+        pipe_col.prop(settings, "keep_backup")
+
+        thresh_box = layout.box()
+        thresh_box.label(text="Thresholds & Deviation", icon="PREFERENCES")
+        thresh_col = thresh_box.column(align=True)
+        thresh_col.use_property_split = True
+        thresh_col.use_property_decorate = False
+        thresh_col.prop(settings, "crease_angle")
+        thresh_col.prop(settings, "coplanar_angle")
+        thresh_col.prop(settings, "aggressiveness")
+        thresh_col.prop(settings, "max_deviation_pct")
+
+        sym_box = layout.box()
+        sym_box.label(text="Symmetry & Guide Creases", icon="MOD_MIRROR")
+        sym_row = sym_box.row(align=True)
+        sym_row.label(text="Symmetry:")
+        sym_row.prop(settings, "symmetry_x", toggle=True)
+        sym_row.prop(settings, "symmetry_y", toggle=True)
+        sym_row.prop(settings, "symmetry_z", toggle=True)
+
+        guide_row = sym_box.row(align=True)
         guide_row.enabled = obj is not None and obj.type == "MESH" and obj.mode == "EDIT"
-        guide_row.label(text="Guide Creases:")
+        guide_row.label(text="Guides:")
         guide_row.operator("poly_gone.mark_guide_crease", text="Mark", icon="EDGESEL")
         guide_row.operator("poly_gone.clear_guide_crease", text="Clear", icon="X")
 
-        # 3. Execute & Results
-        run_box = layout.box()
-        run_box.label(text="3. Optimize & Repair", icon="PLAY")
-        primary_col = run_box.column(align=True)
-        primary_col.scale_y = 1.3
-        primary_col.operator("poly_gone.optimize_budget", text="Optimize Mesh", icon="MOD_DECIM")
+        util_row = sym_box.row(align=True)
+        util_row.operator("poly_gone.repair_mesh", text="Heal Only", icon="TOOL_SETTINGS")
+        util_row.operator("poly_gone.cull_occluded", text="Cull", icon="XRAY")
+        util_row.operator("poly_gone.backup_snapshot", text="Snapshot", icon="DUPLICATE")
 
-        if settings.ui_mode == "ADVANCED":
-            util_row = run_box.row(align=True)
-            util_row.operator("poly_gone.repair_mesh", text="Heal Only", icon="TOOL_SETTINGS")
-            util_row.operator("poly_gone.cull_occluded", text="Cull Internals", icon="XRAY")
+        io_box = layout.box()
+        io_box.label(text="Preset JSON", icon="FILE_TEXT")
+        io_row = io_box.row(align=True)
+        io_row.operator("poly_gone.export_preset", text="Export JSON", icon="EXPORT")
+        io_row.operator("poly_gone.import_preset", text="Import JSON", icon="IMPORT")
 
-        if opt.has_result:
-            opt_stale = obj is None or obj.name != opt.object_name
-            res_row = run_box.row()
-            status_word = "Budget Met" if opt.budget_met else "Over Budget"
-            res_label = f"{opt.initial_tris:,} -> {opt.final_tris:,} tris ({status_word})"
-            if opt_stale:
-                res_label = f"[{opt.object_name}] " + res_label
-            res_row.label(text=res_label, icon="CHECKMARK" if opt.budget_met else "ERROR")
 
-            active_sym = "".join(
-                axis
-                for axis, enabled in (
-                    ("X", settings.symmetry_x),
-                    ("Y", settings.symmetry_y),
-                    ("Z", settings.symmetry_z),
-                )
-                if enabled
-            ) or "Off"
-            res_col = run_box.column(align=True)
-            engine_lbl = opt.engine_used or settings.engine_mode
-            if opt.backend_used:
-                engine_lbl = f"{engine_lbl} ({opt.backend_used})"
-            res_col.label(text=f"Engine: {engine_lbl} | Symmetry: {active_sym}")
-            res_col.label(
-                text=(
-                    f"Culled: {opt.culled_faces:,} faces ({opt.culled_islands} islands) | "
-                    f"Manifold Heal: {'Yes' if opt.manifold_repaired else 'No'}"
-                )
-            )
-            res_col.label(text=f"Surface Drift: Mean {opt.mean_error_pct:.2f}% | Max {opt.max_error_pct:.2f}%")
+class POLYGONE_PT_overlay(Panel):
+    """Collapsible viewport overlay and surface deviation heatmap legend sub-panel."""
 
-        # 4. Non-Destructive Backup Stack
-        stack_box = layout.box()
-        stack_box.label(text="4. Non-Destructive Stack", icon="FILE_BACKUP")
-        stack_box.prop(settings, "keep_backup")
-        btn_row = stack_box.row(align=True)
-        btn_row.operator("poly_gone.backup_snapshot", text="Snapshot", icon="DUPLICATE")
-        has_backup = obj is not None and obj.type == "MESH" and bool(obj.get(BACKUP_PROP_KEY))
-        restore_col = btn_row.column(align=True)
-        restore_col.enabled = has_backup
-        restore_col.operator("poly_gone.restore_backup", text="Restore", icon="LOOP_BACK")
+    bl_label = "Overlay & Heatmap"
+    bl_idname = "POLYGONE_PT_overlay"
+    bl_parent_id = "POLYGONE_PT_main"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Poly Gone"
+    bl_options = {"DEFAULT_CLOSED"}
 
-        # 5. Overlay & Heatmap
-        ov_box = layout.box()
-        ov_box.label(text="5. Overlay & Heatmap", icon="SHADING_WIRE")
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        layout.enabled = not get_progress_state().active
+        settings = context.scene.poly_gone
         overlay_active = OverlayManager.is_enabled()
-        ov_row = ov_box.row(align=True)
+
+        ov_row = layout.row(align=True)
         ov_row.operator(
             "poly_gone.toggle_overlay",
             text="Hide Overlay" if overlay_active else "Show Overlay",
@@ -152,61 +418,116 @@ class POLYGONE_PT_main(Panel):
         )
         ov_row.operator("poly_gone.refresh_overlay", text="", icon="FILE_REFRESH")
 
-        flags_row = ov_box.row(align=True)
+        flags_row = layout.row(align=True)
         flags_row.prop(settings, "overlay_creases", toggle=True)
         flags_row.prop(settings, "overlay_defects", toggle=True)
         flags_row.prop(settings, "overlay_heatmap", toggle=True)
-        if settings.overlay_heatmap or settings.ui_mode == "ADVANCED":
-            ov_box.prop(settings, "heatmap_max_pct")
+
+        slider_col = layout.column(align=True)
+        slider_col.use_property_split = True
+        slider_col.use_property_decorate = False
+        slider_col.prop(settings, "heatmap_max_pct")
+
+        legend = layout.box()
+        legend.label(text="Heatmap & Diagnostic Legend", icon="COLOR")
+        _draw_kv_row(legend, "Green:", "0% Drift / Accurate", factor=0.35, icon="KEYTYPE_JITTER_VEC")
+        _draw_kv_row(legend, "Yellow:", "Moderate (~50% Max)", factor=0.35, icon="KEYTYPE_KEYFRAME_VEC")
+        _draw_kv_row(legend, "Red:", ">= Max Drift / Non-Manifold", factor=0.35, icon="KEYTYPE_EXTREME_VEC")
+        _draw_kv_row(legend, "Cyan / Orange:", "Creases / 6+ Poles", factor=0.45)
 
         ov_data = OverlayManager.get_cached_data() if overlay_active else None
         if ov_data is not None:
-            ov_col = ov_box.column(align=True)
-            ov_col.label(
-                text=(
-                    f"[{ov_data.object_name}] Creases: {len(ov_data.crease_lines) // 2} | "
-                    f"Defects: {len(ov_data.non_manifold_lines) // 2} | Poles: {len(ov_data.high_pole_points)}"
-                )
+            stats = layout.box()
+            _draw_kv_row(stats, "Overlay Target:", ov_data.object_name, factor=0.48)
+            _draw_kv_row(
+                stats,
+                "Creases / Defects:",
+                f"{len(ov_data.crease_lines) // 2:,} / {len(ov_data.non_manifold_lines) // 2:,}",
+                factor=0.52,
             )
+            _draw_kv_row(stats, "High Poles:", f"{len(ov_data.high_pole_points):,}", factor=0.52)
             if ov_data.has_backup_ref:
-                ov_col.label(text=f"Heatmap Max Drift: {ov_data.max_drift_pct:.2f}%")
+                _draw_kv_row(stats, "Max Drift:", f"{ov_data.max_drift_pct:.2f}%", factor=0.52)
 
-        # 6. Batch Optimize / Restore
-        batch_box = layout.box()
-        batch_box.label(text="6. Batch Optimize / Restore", icon="DOCUMENTS")
-        scope_row = batch_box.row(align=True)
+
+class POLYGONE_PT_batch(Panel):
+    """Collapsible batch optimization and restoration sub-panel."""
+
+    bl_label = "Batch Processing"
+    bl_idname = "POLYGONE_PT_batch"
+    bl_parent_id = "POLYGONE_PT_main"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Poly Gone"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        layout.enabled = not get_progress_state().active
+        settings = context.scene.poly_gone
+        batch = context.scene.poly_gone_batch
+        progress = get_progress_state().snapshot()
+        layout.enabled = not progress.active
+
+        scope_row = layout.row(align=True)
         scope_row.prop(settings, "batch_scope", expand=True)
         if settings.batch_scope == "COLLECTION":
-            batch_box.prop(settings, "batch_collection")
-        batch_btn_row = batch_box.row(align=True)
-        batch_btn_row.operator("poly_gone.batch_optimize", text="Batch Optimize", icon="PLAY")
-        batch_btn_row.operator("poly_gone.batch_restore", text="Batch Restore", icon="LOOP_BACK")
+            layout.prop(settings, "batch_collection")
+
+        layout.label(text="Budget Allocation:")
+        bmode_row = layout.row(align=True)
+        bmode_row.prop(settings, "batch_budget_mode", expand=True)
+
+        chk_row = layout.row()
+        chk_row.use_property_split = False
+        chk_row.prop(settings, "batch_honor_engine_override")
+
+        btn_row = layout.row(align=True)
+        btn_row.operator("poly_gone.batch_optimize", text="Batch Optimize", icon="PLAY")
+        btn_row.operator("poly_gone.batch_restore", text="Batch Restore", icon="LOOP_BACK")
 
         if batch.has_result:
-            b_col = batch_box.column(align=True)
-            b_col.label(
-                text=(
-                    f"Batch: {batch.succeeded}/{batch.total_objects} OK | "
-                    f"Skipped: {batch.skipped} | Failed: {batch.failed}"
-                )
+            res_box = layout.box()
+            _draw_kv_row(
+                res_box,
+                "Processed:",
+                f"{batch.succeeded}/{batch.total_objects} OK (Failed: {batch.failed})",
+                factor=0.42,
             )
-            b_col.label(
-                text=f"Total Tris: {batch.total_initial_tris:,} -> {batch.total_final_tris:,}"
+            _draw_kv_row(
+                res_box,
+                "Total Tris:",
+                f"{batch.total_initial_tris:,} -> {batch.total_final_tris:,}",
+                factor=0.42,
+            )
+            _draw_kv_row(
+                res_box,
+                "Budget Mode:",
+                batch.budget_allocation_mode or "TOTAL_BUDGET",
+                factor=0.48,
             )
             if batch.error_summary:
-                b_col.label(text=batch.error_summary, icon="ERROR")
+                res_box.label(text=batch.error_summary, icon="ERROR")
 
 
-_CLASSES = (POLYGONE_PT_main,)
+# Parent-first registration order is required for bl_parent_id collapsible sub-panels.
+_CLASSES = (
+    POLYGONE_PT_main,
+    POLYGONE_PT_diagnostics,
+    POLYGONE_PT_separator,
+    POLYGONE_PT_advanced,
+    POLYGONE_PT_overlay,
+    POLYGONE_PT_batch,
+)
 
 
 def register() -> None:
-    """Register Poly Gone UI panels."""
+    """Register Poly Gone UI panels in parent-first order."""
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
 
 
 def unregister() -> None:
-    """Unregister Poly Gone UI panels."""
+    """Unregister Poly Gone UI panels in child-first reverse order."""
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)

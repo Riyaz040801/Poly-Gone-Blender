@@ -16,11 +16,13 @@ from ._mesh_utils import (
     apply_bmesh_to_object,
     bmesh_bbox_diag,
     count_bmesh_tris,
+    count_non_manifold_edges,
     face_area_epsilon,
     transfer_material_indices,
     weld_distance_epsilon,
 )
 from .budget import DeviationMetrics, compute_deviation_metrics
+from .simplify import SimplifyConfig, decimate_collapse_bmesh, simplify_bmesh
 from .symmetry import (
     SymmetryConfig,
     bisect_for_symmetry,
@@ -49,6 +51,8 @@ class OrganicRemeshConfig:
     shrinkwrap_project: bool = True
     clean_poles: bool = True
     quadwild_executable: str = ""
+    force_watertight: bool = False
+    max_deviation_pct: float = 2.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +219,161 @@ def _clean_poles_and_degenerates(
         bm.normal_update()
 
 
+def _restore_bmesh_from_copy(src_bm: bmesh.types.BMesh, dst_bm: bmesh.types.BMesh) -> None:
+    """Restore ``dst_bm`` from ``src_bm`` preserving faces, materials, seams, and sharp flags."""
+    dst_bm.clear()
+    src_bm.verts.ensure_lookup_table()
+    src_bm.verts.index_update()
+    vmap = {v.index: dst_bm.verts.new(v.co) for v in src_bm.verts}
+    for f in src_bm.faces:
+        try:
+            nf = dst_bm.faces.new([vmap[v.index] for v in f.verts])
+            nf.smooth = f.smooth
+            nf.material_index = f.material_index
+        except ValueError:
+            pass
+    for e in src_bm.edges:
+        v0 = vmap.get(e.verts[0].index)
+        v1 = vmap.get(e.verts[1].index)
+        if v0 is not None and v1 is not None:
+            ne = dst_bm.edges.get((v0, v1))
+            if ne is not None:
+                ne.smooth = e.smooth
+                ne.seam = e.seam
+    dst_bm.normal_update()
+
+
+def _max_ref_loss_or_vert_drift_pct(ref_bm: bmesh.types.BMesh, out_bm: bmesh.types.BMesh) -> float:
+    """Measure max % drift of ref verts/centroids -> out and out verts -> ref."""
+    if not ref_bm.faces or not out_bm.faces or not out_bm.verts:
+        return 0.0
+    diag = bmesh_bbox_diag(ref_bm)
+    if diag <= 1e-12:
+        return 0.0
+    eps = max(1e-9, diag * 1e-6)
+    ref_bvh: BVHTree | None = None
+    out_bvh: BVHTree | None = None
+    try:
+        ref_bvh = BVHTree.FromBMesh(ref_bm, epsilon=eps)
+        out_bvh = BVHTree.FromBMesh(out_bm, epsilon=eps)
+        max_d = 0.0
+        step_rv = max(1, len(ref_bm.verts) // 5000)
+        ref_bm.verts.ensure_lookup_table()
+        for idx in range(0, len(ref_bm.verts), step_rv):
+            _, _, _, d = out_bvh.find_nearest(ref_bm.verts[idx].co)
+            if d is not None and math.isfinite(d) and d > max_d:
+                max_d = d
+        step_rf = max(1, len(ref_bm.faces) // 5000)
+        ref_bm.faces.ensure_lookup_table()
+        for idx in range(0, len(ref_bm.faces), step_rf):
+            _, _, _, d = out_bvh.find_nearest(ref_bm.faces[idx].calc_center_median())
+            if d is not None and math.isfinite(d) and d > max_d:
+                max_d = d
+        step_ov = max(1, len(out_bm.verts) // 5000)
+        out_bm.verts.ensure_lookup_table()
+        for idx in range(0, len(out_bm.verts), step_ov):
+            _, _, _, d = ref_bvh.find_nearest(out_bm.verts[idx].co)
+            if d is not None and math.isfinite(d) and d > max_d:
+                max_d = d
+        return max_d * (100.0 / diag)
+    finally:
+        if ref_bvh is not None:
+            del ref_bvh
+        if out_bvh is not None:
+            del out_bvh
+
+
+def _quadriflow_structure_valid(
+    pre_bm: bmesh.types.BMesh,
+    out_bm: bmesh.types.BMesh,
+    max_deviation_pct: float,
+    half_target_quads: int,
+    has_symmetry: bool = False,
+) -> bool:
+    """Reject QuadriFlow outputs that cap open boundaries or cause structural blowups."""
+    if not out_bm.faces:
+        return False
+
+    pre_bm.edges.ensure_lookup_table()
+    out_bm.edges.ensure_lookup_table()
+    bnd_before = sum(1 for e in pre_bm.edges if e.is_boundary)
+    bnd_after = sum(1 for e in out_bm.edges if e.is_boundary)
+    if bnd_before > 0:
+        if bnd_after == 0:
+            return False
+        if not has_symmetry and bnd_after < int(bnd_before * 0.4):
+            return False
+
+    if max_deviation_pct > 0.0:
+        has_non_manifold = count_non_manifold_edges(pre_bm) > 0
+        pre_tris = max(1, count_bmesh_tris(pre_bm))
+        reduction_ratio = float(pre_tris) / float(max(1, half_target_quads * 2))
+        if has_non_manifold:
+            effective_limit = max_deviation_pct
+        else:
+            # High-ratio quad retopology (e.g., 5120 -> 300 tris) introduces normal chordal sag.
+            effective_limit = max(
+                max_deviation_pct,
+                min(10.0, max_deviation_pct + 0.65 * max(0.0, reduction_ratio - 2.0)),
+            )
+
+        if has_non_manifold or half_target_quads >= 60:
+            dev = compute_deviation_metrics(pre_bm, out_bm)
+            if dev.max_error_pct > effective_limit:
+                return False
+        else:
+            if _max_ref_loss_or_vert_drift_pct(pre_bm, out_bm) > effective_limit:
+                return False
+
+    return True
+
+
+def _run_delimited_decimate_join_fallback(
+    bm: bmesh.types.BMesh,
+    target_tris: int,
+    preserve_sharp: bool,
+    crease_angle_rad: float,
+) -> None:
+    """Safe fallback: delimited DECIMATE(SHARP|SEAM|MATERIAL) + planar join_triangles(<=5 deg)."""
+    safe_target = max(4, int(target_tris))
+    if preserve_sharp and bm.edges:
+        _mark_sharp_creases(bm, crease_angle_rad)
+
+    if count_bmesh_tris(bm) > safe_target:
+        ok = decimate_collapse_bmesh(
+            bm,
+            target_tris=safe_target,
+            lock_features=preserve_sharp,
+            delimit_materials=True,
+            delimit_seams=True,
+        )
+        if not ok:
+            simplify_bmesh(
+                bm,
+                SimplifyConfig(
+                    target_tris=safe_target,
+                    crease_angle_rad=crease_angle_rad,
+                    dissolve_coplanar=False,
+                    lock_features=preserve_sharp,
+                    mark_sharp_by_angle=False,
+                ),
+            )
+
+    if bm.faces:
+        bmesh.ops.triangulate(bm, faces=bm.faces[:])
+        bmesh.ops.join_triangles(
+            bm,
+            faces=bm.faces[:],
+            cmp_seam=True,
+            cmp_sharp=bool(preserve_sharp),
+            cmp_materials=True,
+            angle_face_threshold=min(crease_angle_rad, math.radians(5.0)),
+            angle_shape_threshold=math.radians(90.0),
+        )
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        bm.normal_update()
+
+
 def remesh_organic_bmesh(
     bm: bmesh.types.BMesh,
     config: OrganicRemeshConfig | None = None,
@@ -234,6 +393,7 @@ def remesh_organic_bmesh(
         )
 
     ref_bm = bm.copy()
+    ref_bvh: BVHTree | None = None
     try:
         ref_bm.verts.ensure_lookup_table()
         ref_bm.faces.ensure_lookup_table()
@@ -266,54 +426,57 @@ def remesh_organic_bmesh(
             )
             backend_used = solver_result.backend_used
 
-            if symmetry_axes and bm.faces:
-                _strip_symmetry_plane_caps(
+            # Forbid silent VOXEL_QUADRIFLOW fallback when force_watertight=False.
+            reject_to_fallback = False
+            if backend_used == "VOXEL_QUADRIFLOW" and not cfg.force_watertight:
+                reject_to_fallback = True
+            elif backend_used == "JOIN_TRIANGLES":
+                reject_to_fallback = True
+
+            if not reject_to_fallback:
+                if symmetry_axes and bm.faces:
+                    _strip_symmetry_plane_caps(
+                        bm,
+                        symmetry_axes=symmetry_axes,
+                        diag=diag,
+                        weld_distance=cfg.symmetry.weld_distance,
+                    )
+
+                sym_snap_tol = max(weld_distance_epsilon(diag), cfg.symmetry.weld_distance)
+                if cfg.shrinkwrap_project and ref_bvh is not None and bm.verts:
+                    _project_verts_to_bvh(ref_bvh, bm.verts[:], symmetry_axes, sym_snap_tol)
+                    if bm.faces:
+                        bm.normal_update()
+
+                if cfg.clean_poles and bm.faces:
+                    _clean_poles_and_degenerates(
+                        bm,
+                        ref_bvh=ref_bvh,
+                        cfg=cfg,
+                        symmetry_axes=symmetry_axes,
+                        diag=diag,
+                    )
+
+                if backend_used in {"QUADRIFLOW", "VOXEL_QUADRIFLOW"}:
+                    if not _quadriflow_structure_valid(
+                        pre_solve_bm,
+                        bm,
+                        max_deviation_pct=cfg.max_deviation_pct,
+                        half_target_quads=half_target_quads,
+                        has_symmetry=bool(symmetry_axes),
+                    ):
+                        reject_to_fallback = True
+
+            # Never commit collapsed, capped-boundary, or over-deviated solver outputs.
+            if (reject_to_fallback or not bm.faces) and pre_solve_bm.faces:
+                _restore_bmesh_from_copy(pre_solve_bm, bm)
+                _run_delimited_decimate_join_fallback(
                     bm,
-                    symmetry_axes=symmetry_axes,
-                    diag=diag,
-                    weld_distance=cfg.symmetry.weld_distance,
+                    target_tris=max(4, half_target_quads * 2),
+                    preserve_sharp=cfg.preserve_sharp,
+                    crease_angle_rad=cfg.crease_angle_rad,
                 )
-
-            sym_snap_tol = max(weld_distance_epsilon(diag), cfg.symmetry.weld_distance)
-            if cfg.shrinkwrap_project and ref_bvh is not None and bm.verts:
-                _project_verts_to_bvh(ref_bvh, bm.verts[:], symmetry_axes, sym_snap_tol)
-                if bm.faces:
-                    bm.normal_update()
-
-            if cfg.clean_poles and bm.faces:
-                _clean_poles_and_degenerates(
-                    bm,
-                    ref_bvh=ref_bvh,
-                    cfg=cfg,
-                    symmetry_axes=symmetry_axes,
-                    diag=diag,
-                )
-
-            # Never wipe a non-empty mesh if solver + projection/cleanup collapsed all faces.
-            if not bm.faces and pre_solve_bm.faces:
-                bm.clear()
-                fallback_copy = pre_solve_bm.copy()
-                try:
-                    tris = [f for f in fallback_copy.faces if len(f.verts) == 3]
-                    if tris:
-                        bmesh.ops.join_triangles(
-                            fallback_copy,
-                            faces=tris,
-                            cmp_seam=True,
-                            cmp_sharp=cfg.preserve_sharp,
-                            cmp_materials=True,
-                        )
-                    fallback_copy.verts.ensure_lookup_table()
-                    fallback_copy.verts.index_update()
-                    vmap = {v.index: bm.verts.new(v.co) for v in fallback_copy.verts}
-                    for f in fallback_copy.faces:
-                        try:
-                            bm.faces.new([vmap[v.index] for v in f.verts])
-                        except ValueError:
-                            pass
-                    backend_used = "JOIN_TRIANGLES"
-                finally:
-                    fallback_copy.free()
+                backend_used = "JOIN_TRIANGLES"
         finally:
             pre_solve_bm.free()
 
@@ -350,6 +513,8 @@ def remesh_organic_bmesh(
             deviation=deviation,
         )
     finally:
+        if ref_bvh is not None:
+            del ref_bvh
         ref_bm.free()
 
 

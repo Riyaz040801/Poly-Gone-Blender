@@ -23,12 +23,14 @@ class HardSurfaceConfig:
     """Configuration for hard-surface simplification and quad-panel generation."""
 
     target_tris: int = 10000
-    strict_budget: bool = True
+    strict_budget: bool = False
     crease_angle_rad: float = math.radians(35.0)
     coplanar_angle_rad: float = math.radians(1.5)
     lock_circular_holes: bool = True
     join_quads: bool = True
-    aggressiveness: float = 7.0
+    aggressiveness: float = 3.0
+    dissolve_coplanar: bool = True
+    skip_open_cut_dissolve: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,32 +258,41 @@ def remesh_hardsurface_bmesh(
         if cfg.lock_circular_holes:
             circular_loops_locked = _lock_circular_hole_loops(bm)
 
-        edges_before = len(bm.edges)
-        _dissolve_coplanar_interior_edges(
-            bm,
-            coplanar_angle_rad=cfg.coplanar_angle_rad,
-            crease_angle_rad=cfg.crease_angle_rad,
-        )
-        _dissolve_collinear_boundary_verts(bm, coplanar_angle_rad=cfg.coplanar_angle_rad)
-        coplanar_dissolved = max(0, edges_before - len(bm.edges))
+        if bm.edges:
+            _mark_sharp_edges(bm, cfg.crease_angle_rad)
 
-        enforce_triangle_budget(
-            bm,
-            BudgetConfig(
-                target_tris=safe_target,
-                strict_budget=cfg.strict_budget,
-                crease_angle_rad=cfg.crease_angle_rad,
-                coplanar_angle_rad=cfg.coplanar_angle_rad,
-                dissolve_coplanar=False,
-                lock_features=True,
-                aggressiveness=cfg.aggressiveness,
-            ),
-        )
+        coplanar_dissolved = 0
+        if initial_tris > safe_target:
+            enforce_triangle_budget(
+                bm,
+                BudgetConfig(
+                    target_tris=safe_target,
+                    strict_budget=cfg.strict_budget,
+                    crease_angle_rad=cfg.crease_angle_rad,
+                    coplanar_angle_rad=cfg.coplanar_angle_rad,
+                    dissolve_coplanar=False,
+                    lock_features=True,
+                    aggressiveness=cfg.aggressiveness,
+                ),
+            )
 
-        if cfg.lock_circular_holes:
-            _lock_circular_hole_loops(bm)
+            if cfg.lock_circular_holes:
+                _lock_circular_hole_loops(bm)
 
-        _mark_sharp_edges(bm, cfg.crease_angle_rad)
+            # Dissolve coplanar edges / collinear boundary verts only AFTER simplification,
+            # and skip on open-cut meshes so cut borders are never altered.
+            if cfg.dissolve_coplanar and not cfg.skip_open_cut_dissolve and bm.faces:
+                edges_before = len(bm.edges)
+                _dissolve_coplanar_interior_edges(
+                    bm,
+                    coplanar_angle_rad=cfg.coplanar_angle_rad,
+                    crease_angle_rad=cfg.crease_angle_rad,
+                )
+                _dissolve_collinear_boundary_verts(bm, coplanar_angle_rad=cfg.coplanar_angle_rad)
+                coplanar_dissolved = max(0, edges_before - len(bm.edges))
+
+        if bm.edges:
+            _mark_sharp_edges(bm, cfg.crease_angle_rad)
 
         if cfg.join_quads and bm.faces:
             _clear_coplanar_false_sharps(bm, cfg.coplanar_angle_rad)
@@ -293,7 +304,7 @@ def remesh_hardsurface_bmesh(
                     cmp_seam=True,
                     cmp_sharp=True,
                     cmp_materials=True,
-                    angle_face_threshold=min(cfg.crease_angle_rad, math.radians(20.0)),
+                    angle_face_threshold=min(cfg.crease_angle_rad, math.radians(5.0)),
                     angle_shape_threshold=math.radians(90.0),
                 )
 

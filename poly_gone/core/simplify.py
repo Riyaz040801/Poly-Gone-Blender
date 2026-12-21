@@ -7,6 +7,7 @@ import math
 
 import bmesh
 import bpy
+from mathutils.bvhtree import BVHTree
 import numpy as np
 
 from ._deps import import_optional
@@ -27,9 +28,9 @@ class SimplifyConfig:
     target_tris: int = 10000
     crease_angle_rad: float = math.radians(35.0)
     coplanar_angle_rad: float = math.radians(1.5)
-    dissolve_coplanar: bool = True
+    dissolve_coplanar: bool = False
     lock_features: bool = True
-    aggressiveness: float = 7.0
+    aggressiveness: float = 3.0
     mark_sharp_by_angle: bool = True
 
 
@@ -151,11 +152,27 @@ def _run_fast_simplification(
 
     # Snapshot so any failure in fast_simplification leaves bm uncorrupted for fallback.
     work_bm = bm.copy()
+    split_bvh: BVHTree | None = None
     try:
         split_done = False
         if lock_features:
             feature_edges = _collect_feature_edges(work_bm, crease_angle_rad, coplanar_angle_rad)
             if feature_edges:
+                split_face_set: set[bmesh.types.BMFace] = set()
+                for fe in feature_edges:
+                    for lf in fe.link_faces:
+                        split_face_set.add(lf)
+                if split_face_set:
+                    split_verts_list = [v.co.copy() for v in work_bm.verts]
+                    work_bm.verts.ensure_lookup_table()
+                    work_bm.verts.index_update()
+                    split_polys = [[v.index for v in f.verts] for f in split_face_set]
+                    split_bvh = BVHTree.FromPolygons(
+                        split_verts_list,
+                        split_polys,
+                        all_triangles=False,
+                        epsilon=max(1e-9, diag * 1e-6),
+                    )
                 bmesh.ops.split_edges(work_bm, edges=feature_edges)
                 split_done = True
 
@@ -205,8 +222,23 @@ def _run_fast_simplification(
                 except ValueError:
                     pass
 
+        # Only weld boundary vertices adjacent to split creases; never blind-weld thin walls.
         if split_done and len(bm.verts) > 0:
-            bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=weld_dist)
+            bm.edges.ensure_lookup_table()
+            bm.verts.ensure_lookup_table()
+            if split_bvh is not None:
+                crease_tol = max(weld_dist * 4.0, diag * 1e-4)
+                weld_candidates = [
+                    v
+                    for v in bm.verts
+                    if v.is_boundary
+                    and (d := split_bvh.find_nearest(v.co)[3]) is not None
+                    and d <= crease_tol
+                ]
+            else:
+                weld_candidates = [v for v in bm.verts if v.is_boundary]
+            if weld_candidates:
+                bmesh.ops.remove_doubles(bm, verts=weld_candidates, dist=weld_dist)
 
         _cleanup_degenerate_faces(bm, area_eps=area_eps, dist_eps=weld_dist)
         if not bm.faces and len(work_bm.faces) > 0:
@@ -226,7 +258,100 @@ def _run_fast_simplification(
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
         return True
     finally:
+        if split_bvh is not None:
+            del split_bvh
         work_bm.free()
+
+
+def decimate_collapse_bmesh(
+    bm: bmesh.types.BMesh,
+    target_tris: int,
+    lock_features: bool = True,
+    delimit_materials: bool = True,
+    delimit_seams: bool = True,
+) -> bool:
+    """Simplify ``bm`` via Blender's C++ DECIMATE(COLLAPSE) with feature/seam/material delimiters."""
+    safe_target = max(1, int(target_tris))
+    if not bm.faces:
+        return True
+    cur_tris = count_bmesh_tris(bm)
+    if cur_tris <= safe_target:
+        return True
+    if safe_target < 4 or getattr(bpy.context, "scene", None) is None:
+        return False
+
+    with recentered_bmesh(bm):
+        non_tris = [f for f in bm.faces if len(f.verts) > 3]
+        if non_tris:
+            bmesh.ops.triangulate(bm, faces=non_tris)
+
+        diag = bmesh_bbox_diag(bm)
+        weld_dist = weld_distance_epsilon(diag)
+        area_eps = face_area_epsilon(diag)
+        scale_to_unit = (1.0 / diag) if (diag > 0.0 and (diag < 1e-3 or diag > 1e4)) else 1.0
+
+        delimit: set[str] = set()
+        if lock_features:
+            delimit.add("SHARP")
+        if delimit_seams:
+            delimit.add("SEAM")
+        if delimit_materials:
+            delimit.add("MATERIAL")
+
+        ran_ok = False
+        for _ in range(3):
+            cur_faces = len(bm.faces)
+            if cur_faces <= safe_target or cur_faces <= 4:
+                break
+
+            tmp_mesh = bpy.data.meshes.new("_PolyGone_Decimate_Tmp")
+            tmp_obj = bpy.data.objects.new("_PolyGone_Decimate_Tmp", tmp_mesh)
+            try:
+                if scale_to_unit != 1.0:
+                    for v in bm.verts:
+                        v.co *= scale_to_unit
+                bm.to_mesh(tmp_mesh)
+                if scale_to_unit != 1.0:
+                    inv_scale = 1.0 / scale_to_unit
+                    for v in bm.verts:
+                        v.co *= inv_scale
+
+                bpy.context.scene.collection.objects.link(tmp_obj)
+                mod = tmp_obj.modifiers.new(name="PG_Decimate", type="DECIMATE")
+                mod.decimate_type = "COLLAPSE"
+                mod.ratio = max(1e-4, min(1.0, float(safe_target) / float(cur_faces)))
+                if hasattr(mod, "use_collapse_triangulate"):
+                    mod.use_collapse_triangulate = True
+                if delimit:
+                    mod.delimit = delimit
+
+                depsgraph = bpy.context.evaluated_depsgraph_get()
+                eval_obj = tmp_obj.evaluated_get(depsgraph)
+                eval_mesh = eval_obj.to_mesh()
+                try:
+                    if len(eval_mesh.polygons) > 0:
+                        bm.clear()
+                        bm.from_mesh(eval_mesh)
+                        if scale_to_unit != 1.0:
+                            inv_scale = 1.0 / scale_to_unit
+                            for v in bm.verts:
+                                v.co *= inv_scale
+                        ran_ok = True
+                    else:
+                        break
+                finally:
+                    eval_obj.to_mesh_clear()
+            finally:
+                bpy.data.objects.remove(tmp_obj, do_unlink=True)
+                bpy.data.meshes.remove(tmp_mesh)
+
+            if len(bm.faces) >= cur_faces:
+                break
+
+        if ran_ok and bm.faces:
+            _cleanup_degenerate_faces(bm, area_eps=area_eps, dist_eps=weld_dist)
+            bm.normal_update()
+        return ran_ok
 
 
 def _run_blender_decimate_fallback(bm: bmesh.types.BMesh, target_tris: int, lock_features: bool) -> None:
@@ -236,55 +361,15 @@ def _run_blender_decimate_fallback(bm: bmesh.types.BMesh, target_tris: int, lock
     diag = bmesh_bbox_diag(bm)
     weld_dist = weld_distance_epsilon(diag)
     area_eps = face_area_epsilon(diag)
-    # Normalize extreme scales so Blender's C++ DECIMATE modifier epsilons never wipe micro meshes.
-    scale_to_unit = (1.0 / diag) if (diag > 0.0 and (diag < 1e-3 or diag > 1e4)) else 1.0
 
-    # DECIMATE modifier requires > 3 input faces.
-    for _ in range(3):
-        cur_tris = len(bm.faces)
-        if cur_tris <= safe_target or cur_tris <= 4:
-            break
-
-        tmp_mesh = bpy.data.meshes.new("_PolyGone_Decimate_Tmp")
-        tmp_obj = bpy.data.objects.new("_PolyGone_Decimate_Tmp", tmp_mesh)
-        try:
-            if scale_to_unit != 1.0:
-                for v in bm.verts:
-                    v.co *= scale_to_unit
-            bm.to_mesh(tmp_mesh)
-            if scale_to_unit != 1.0:
-                inv_scale = 1.0 / scale_to_unit
-                for v in bm.verts:
-                    v.co *= inv_scale
-
-            bpy.context.scene.collection.objects.link(tmp_obj)
-            mod = tmp_obj.modifiers.new(name="PG_Decimate", type="DECIMATE")
-            mod.decimate_type = "COLLAPSE"
-            mod.ratio = max(0.001, min(1.0, float(safe_target) / float(cur_tris)))
-            if lock_features:
-                mod.delimit = {"SHARP", "SEAM"}
-
-            depsgraph = bpy.context.evaluated_depsgraph_get()
-            eval_obj = tmp_obj.evaluated_get(depsgraph)
-            eval_mesh = eval_obj.to_mesh()
-            try:
-                if len(eval_mesh.polygons) > 0:
-                    bm.clear()
-                    bm.from_mesh(eval_mesh)
-                    if scale_to_unit != 1.0:
-                        inv_scale = 1.0 / scale_to_unit
-                        for v in bm.verts:
-                            v.co *= inv_scale
-                else:
-                    break
-            finally:
-                eval_obj.to_mesh_clear()
-        finally:
-            bpy.data.objects.remove(tmp_obj, do_unlink=True)
-            bpy.data.meshes.remove(tmp_mesh)
-
-        if len(bm.faces) >= cur_tris:
-            break
+    if safe_target >= 4 and len(bm.faces) > safe_target:
+        decimate_collapse_bmesh(
+            bm,
+            target_tris=safe_target,
+            lock_features=lock_features,
+            delimit_materials=True,
+            delimit_seams=True,
+        )
 
     # Final shortest-edge collapse when target < 4 or DECIMATE hit its 4-face floor.
     while count_bmesh_tris(bm) > safe_target and len(bm.faces) > 1 and bm.edges:
@@ -304,31 +389,54 @@ def simplify_bmesh(bm: bmesh.types.BMesh, config: SimplifyConfig | None = None) 
     if initial_tris == 0:
         return SimplifyReport(0, 0, 0, False, cfg.lock_features)
 
+    if initial_tris <= cfg.target_tris and not cfg.dissolve_coplanar:
+        return SimplifyReport(
+            initial_tris=initial_tris,
+            coplanar_dissolved_edges=0,
+            final_tris=initial_tris,
+            used_fast_simplification=False,
+            features_locked=cfg.lock_features,
+        )
+
     with recentered_bmesh(bm):
+        used_fast = False
+        if count_bmesh_tris(bm) > cfg.target_tris:
+            if cfg.mark_sharp_by_angle and cfg.lock_features and bm.edges:
+                _mark_sharp_edges(bm, cfg.crease_angle_rad)
+
+            used_decimate = False
+            if cfg.target_tris >= 4 and getattr(bpy.context, "scene", None) is not None:
+                used_decimate = decimate_collapse_bmesh(
+                    bm,
+                    target_tris=cfg.target_tris,
+                    lock_features=cfg.lock_features,
+                    delimit_materials=True,
+                    delimit_seams=True,
+                )
+
+            if not used_decimate:
+                used_fast = _run_fast_simplification(
+                    bm,
+                    target_tris=cfg.target_tris,
+                    lock_features=cfg.lock_features,
+                    crease_angle_rad=cfg.crease_angle_rad,
+                    coplanar_angle_rad=cfg.coplanar_angle_rad,
+                    agg=cfg.aggressiveness,
+                )
+                if not used_fast:
+                    _run_blender_decimate_fallback(
+                        bm,
+                        target_tris=cfg.target_tris,
+                        lock_features=cfg.lock_features,
+                    )
+
         coplanar_dissolved = 0
-        if cfg.dissolve_coplanar:
+        if cfg.dissolve_coplanar and bm.faces:
             coplanar_dissolved = _dissolve_coplanar_interior_edges(
                 bm,
                 coplanar_angle_rad=cfg.coplanar_angle_rad,
                 crease_angle_rad=cfg.crease_angle_rad,
             )
-
-        used_fast = False
-        if count_bmesh_tris(bm) > cfg.target_tris:
-            used_fast = _run_fast_simplification(
-                bm,
-                target_tris=cfg.target_tris,
-                lock_features=cfg.lock_features,
-                crease_angle_rad=cfg.crease_angle_rad,
-                coplanar_angle_rad=cfg.coplanar_angle_rad,
-                agg=cfg.aggressiveness,
-            )
-            if not used_fast:
-                _run_blender_decimate_fallback(
-                    bm,
-                    target_tris=cfg.target_tris,
-                    lock_features=cfg.lock_features,
-                )
 
         if cfg.mark_sharp_by_angle and bm.edges:
             _mark_sharp_edges(bm, cfg.crease_angle_rad)

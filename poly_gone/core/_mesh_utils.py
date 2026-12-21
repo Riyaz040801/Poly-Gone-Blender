@@ -59,12 +59,12 @@ def bmesh_bbox_diag(bm: bmesh.types.BMesh) -> float:
 def recentered_bmesh(bm: bmesh.types.BMesh) -> Iterator[tuple[Vector, float]]:
     """Temporarily shift/scale ``bm`` into a unit box at the origin to prevent float32 loss."""
     min_co, max_co, diag = bmesh_bbox_bounds(bm)
-    if not bm.verts or diag <= 1e-24:
+    if not bm.verts or not math.isfinite(diag) or diag <= 1e-24:
         yield (Vector((0.0, 0.0, 0.0)), 1.0)
         return
 
     raw_center = (min_co + max_co) * 0.5
-    needs_shift = raw_center.length > max(10.0, diag * 10.0)
+    needs_shift = math.isfinite(raw_center.length) and raw_center.length > max(10.0, diag * 10.0)
     needs_scale = diag < 1e-4 or diag > 1e4
 
     if not needs_shift and not needs_scale:
@@ -73,6 +73,9 @@ def recentered_bmesh(bm: bmesh.types.BMesh) -> Iterator[tuple[Vector, float]]:
 
     shift = raw_center if needs_shift else Vector((0.0, 0.0, 0.0))
     scale = (1.0 / diag) if needs_scale else 1.0
+    if not math.isfinite(scale) or scale <= 0.0:
+        needs_scale = False
+        scale = 1.0
 
     for v in bm.verts:
         if needs_shift:
