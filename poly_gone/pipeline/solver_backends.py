@@ -406,3 +406,73 @@ def solve_organic_quads(
             )
         finally:
             ref_bm.free()
+
+
+def run_planar_dissolve_bmesh(
+    bm: bmesh.types.BMesh,
+    angle_limit_rad: float = math.radians(1.0),
+    delimit_sharp: bool = True,
+    delimit_seam: bool = True,
+    delimit_materials: bool = True,
+) -> bool:
+    """Dissolve coplanar faces in ``bm`` using Blender's C++ ``DECIMATE(DISSOLVE)`` modifier.
+
+    Skips curved smooth regions safely via ``angle_limit`` and ``delimit`` flags while
+    preserving UV seams, sharp creases, materials, and open borders.
+    """
+    if not bm.faces or not bm.verts:
+        return False
+
+    tmp_mesh = bpy.data.meshes.new("_PolyGone_PlanarDissolve_Tmp")
+    tmp_obj = bpy.data.objects.new("_PolyGone_PlanarDissolve_Tmp", tmp_mesh)
+    new_mesh: bpy.types.Mesh | None = None
+    try:
+        bm.to_mesh(tmp_mesh)
+        tmp_mesh.update()
+        bpy.context.scene.collection.objects.link(tmp_obj)
+
+        mod = tmp_obj.modifiers.new(name="PG_PlanarDissolve", type="DECIMATE")
+        mod.decimate_type = "DISSOLVE"
+        mod.angle_limit = max(0.0, min(math.pi, float(angle_limit_rad)))
+        if hasattr(mod, "use_dissolve_boundaries"):
+            mod.use_dissolve_boundaries = False
+
+        delimit: set[str] = set()
+        if delimit_sharp:
+            delimit.add("SHARP")
+        if delimit_seam:
+            delimit.add("SEAM")
+            delimit.add("UV")
+        if delimit_materials:
+            delimit.add("MATERIAL")
+        mod.delimit = delimit
+
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        depsgraph.update()
+        eval_obj = tmp_obj.evaluated_get(depsgraph)
+        new_mesh = bpy.data.meshes.new_from_object(
+            eval_obj,
+            preserve_all_data_layers=True,
+            depsgraph=depsgraph,
+        )
+        if mod.name in tmp_obj.modifiers:
+            tmp_obj.modifiers.remove(mod)
+
+        if len(new_mesh.polygons) == 0:
+            return False
+
+        bm.clear()
+        bm.from_mesh(new_mesh)
+        bm.normal_update()
+        return len(bm.faces) > 0
+    except Exception:
+        return False
+    finally:
+        if new_mesh is not None and new_mesh.name in bpy.data.meshes:
+            if new_mesh.users == 0:
+                bpy.data.meshes.remove(new_mesh)
+        if tmp_obj.name in bpy.data.objects:
+            bpy.data.objects.remove(tmp_obj, do_unlink=True)
+        if tmp_mesh.name in bpy.data.meshes and tmp_mesh.users == 0:
+            bpy.data.meshes.remove(tmp_mesh)
+

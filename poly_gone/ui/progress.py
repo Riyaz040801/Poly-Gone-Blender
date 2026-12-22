@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import importlib.util
 import math
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import bpy
 from bpy.app.handlers import persistent
@@ -187,9 +188,18 @@ class ProgressState:
             )
 
 
+@runtime_checkable
+class SubprocessWorkerProtocol(Protocol):
+    """Protocol for cancellable, cleanable background subprocess worker jobs."""
+
+    def poll(self) -> str: ...
+    def cancel(self) -> None: ...
+    def cleanup(self) -> None: ...
+
+
 _PROGRESS_STATE = ProgressState()
 _ACTIVE_JOBS_LOCK = threading.RLock()
-_ACTIVE_JOBS: set[SubprocessQEMJob] = set()
+_ACTIVE_JOBS: set[SubprocessWorkerProtocol] = set()
 
 _HUD_LOCK = threading.RLock()
 _hud_handler: Any = None
@@ -201,18 +211,25 @@ def get_progress_state() -> ProgressState:
     return _PROGRESS_STATE
 
 
-def _register_active_job(job: SubprocessQEMJob) -> None:
+def register_active_job(job: SubprocessWorkerProtocol) -> None:
+    """Track an active subprocess worker so cancel/load_pre guards clean it up."""
     with _ACTIVE_JOBS_LOCK:
         _ACTIVE_JOBS.add(job)
 
 
-def _unregister_active_job(job: SubprocessQEMJob) -> None:
+def unregister_active_job(job: SubprocessWorkerProtocol) -> None:
+    """Remove a finished or cleaned-up subprocess worker from tracking."""
     with _ACTIVE_JOBS_LOCK:
         _ACTIVE_JOBS.discard(job)
 
 
+# Backward-compatible private aliases.
+_register_active_job = register_active_job
+_unregister_active_job = unregister_active_job
+
+
 def cancel_all_active_jobs() -> int:
-    """Terminate and clean up all currently tracked QEM subprocess jobs."""
+    """Terminate and clean up all currently tracked subprocess worker jobs."""
     with _ACTIVE_JOBS_LOCK:
         jobs = list(_ACTIVE_JOBS)
     for job in jobs:
@@ -220,6 +237,11 @@ def cancel_all_active_jobs() -> int:
             job.cancel()
         except Exception:
             pass
+        try:
+            job.cleanup()
+        except Exception:
+            pass
+        unregister_active_job(job)
     return len(jobs)
 
 
@@ -266,6 +288,148 @@ def find_bundled_python() -> str | None:
                 return str(candidate)
         except OSError:
             continue
+    return None
+
+
+def _dir_contains_package_no_import(base_dir: Path, package_name: str) -> bool:
+    """Return True if ``base_dir`` directly contains ``package_name`` without importing it."""
+    try:
+        if not base_dir.is_dir():
+            return False
+    except OSError:
+        return False
+
+    pkg_dir = base_dir / package_name
+    try:
+        if pkg_dir.is_dir():
+            if (pkg_dir / "__init__.py").is_file() or (pkg_dir / "__init__.pyc").is_file():
+                return True
+            for ext in ("*.pyd", "*.so", "*.dylib"):
+                if any(pkg_dir.glob(ext)):
+                    return True
+    except OSError:
+        pass
+
+    for candidate in (f"{package_name}.py", f"{package_name}.pyd", f"{package_name}.so"):
+        try:
+            if (base_dir / candidate).is_file():
+                return True
+        except OSError:
+            pass
+
+    for pattern in (f"{package_name}.*.pyd", f"{package_name}.*.so"):
+        try:
+            if any(base_dir.glob(pattern)):
+                return True
+        except OSError:
+            pass
+
+    return False
+
+
+def _root_from_spec_origin(origin: str, package_name: str) -> str | None:
+    if not origin or origin in {"built-in", "frozen"}:
+        return None
+    try:
+        origin_path = Path(origin).resolve()
+    except OSError:
+        return None
+    if origin_path.name.startswith("__init__."):
+        return str(origin_path.parent.parent)
+    if origin_path.parent.name == package_name:
+        return str(origin_path.parent.parent)
+    return str(origin_path.parent)
+
+
+def find_package_root_no_import(package_name: str) -> str | None:
+    """Locate a package's parent site-packages root without importing or executing it.
+
+    Critical on Windows for native ``.pyd`` extensions (e.g. ``quadloom_native``) so the
+    parent Blender process never loads and DLL-locks the binary.
+    """
+    if not package_name or not isinstance(package_name, str):
+        return None
+    top_name = package_name.strip()
+    if not top_name:
+        return None
+
+    # Only call importlib.util.find_spec for top-level names; dotted names can import parents.
+    if "." not in top_name:
+        try:
+            spec = importlib.util.find_spec(top_name)
+        except (ImportError, ModuleNotFoundError, ValueError):
+            spec = None
+        if spec is not None:
+            locs = getattr(spec, "submodule_search_locations", None)
+            if locs:
+                for loc in locs:
+                    if not loc:
+                        continue
+                    try:
+                        return str(Path(loc).resolve().parent)
+                    except OSError:
+                        continue
+            root = _root_from_spec_origin(getattr(spec, "origin", "") or "", top_name)
+            if root is not None:
+                return root
+
+    candidate_dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add_dir(path_obj: Path) -> None:
+        try:
+            key = str(path_obj.resolve()).lower() if os.name == "nt" else str(path_obj.resolve())
+        except OSError:
+            key = str(path_obj)
+        if key not in seen:
+            seen.add(key)
+            candidate_dirs.append(path_obj)
+
+    if _DEV_SITE_DIR is not None:
+        _add_dir(Path(_DEV_SITE_DIR))
+
+    for entry in sys.path:
+        if entry:
+            _add_dir(Path(entry))
+
+    # Also inspect sibling .dev_site_py* directories (preferring current major.minor first).
+    py_tag = f".dev_site_py{sys.version_info.major}{sys.version_info.minor}"
+    dev_roots: list[Path] = []
+    if _DEV_SITE_DIR is not None:
+        dev_roots.append(Path(_DEV_SITE_DIR).parent)
+    try:
+        dev_roots.append(Path(__file__).resolve().parents[2])
+    except IndexError:
+        pass
+
+    matching_dev: list[Path] = []
+    other_dev: list[Path] = []
+    for dev_root in dev_roots:
+        try:
+            if not dev_root.is_dir():
+                continue
+            for child in sorted(dev_root.glob(".dev_site_py*")):
+                if not child.is_dir():
+                    continue
+                if child.name.lower().startswith(py_tag):
+                    matching_dev.append(child)
+                else:
+                    other_dev.append(child)
+        except OSError:
+            continue
+
+    for dev_dir in matching_dev:
+        _add_dir(dev_dir)
+    for dev_dir in other_dev:
+        _add_dir(dev_dir)
+
+    target_name = top_name.split(".")[0]
+    for base_dir in candidate_dirs:
+        if _dir_contains_package_no_import(base_dir, target_name):
+            try:
+                return str(base_dir.resolve())
+            except OSError:
+                return str(base_dir)
     return None
 
 
@@ -342,10 +506,22 @@ class SubprocessQEMJob:
         agg: float = 4.0,
         preserve_border: bool = True,
         python_executable: str | None = None,
+        timeout_sec: float | None = 120.0,
     ) -> None:
         self.target_tris = int(target_tris)
         self.agg = float(agg)
         self.preserve_border = bool(preserve_border)
+        if timeout_sec is not None:
+            t_val = float(timeout_sec)
+            if math.isfinite(t_val) and t_val >= 0.0:
+                self.timeout_sec: float | None = t_val
+                self._deadline: float | None = time.monotonic() + t_val
+            else:
+                self.timeout_sec = None
+                self._deadline = None
+        else:
+            self.timeout_sec = None
+            self._deadline = None
         self.error_message: str = ""
         self._cancelled = False
         self._cleaned = False
@@ -412,6 +588,20 @@ class SubprocessQEMJob:
             self._close_stderr()
             self.cleanup()
 
+    @property
+    def error(self) -> str:
+        """Error message alias kept in sync with ``error_message``."""
+        return self.error_message
+
+    @error.setter
+    def error(self, value: str) -> None:
+        self.error_message = str(value)
+
+    @property
+    def deadline(self) -> float | None:
+        """Wall-clock monotonic deadline after which ``poll()`` terminates the worker."""
+        return self._deadline
+
     def _close_stderr(self) -> None:
         if self._stderr_handle is not None:
             try:
@@ -440,10 +630,15 @@ class SubprocessQEMJob:
 
         rc = self.proc.poll()
         if rc is None:
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                t_label = f"{self.timeout_sec:.1f}" if self.timeout_sec is not None else "0.0"
+                self.error = f"Timed out after {t_label}s"
+                self.cancel()
+                return "error"
             return "running"
 
         self._close_stderr()
-        _unregister_active_job(self)
+        unregister_active_job(self)
         if rc == 0 and self.out_npz is not None and self.out_npz.is_file():
             return "done"
 
@@ -454,9 +649,15 @@ class SubprocessQEMJob:
     def wait(self, timeout: float | None = None) -> str:
         """Wait for completion up to ``timeout`` seconds and return status string."""
         if self.proc is not None and self.proc.poll() is None and not self._cancelled:
+            eff_timeout = timeout
+            if self._deadline is not None:
+                remaining = max(0.0, self._deadline - time.monotonic())
+                eff_timeout = remaining if eff_timeout is None else min(eff_timeout, remaining)
             try:
-                self.proc.wait(timeout=timeout)
+                self.proc.wait(timeout=eff_timeout)
             except subprocess.TimeoutExpired:
+                if self._deadline is not None and time.monotonic() >= self._deadline:
+                    return self.poll()
                 return "running"
         return self.poll()
 

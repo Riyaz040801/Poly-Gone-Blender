@@ -37,6 +37,7 @@ _AXIS_NORMAL: dict[str, Vector] = {
     "Y": Vector((0.0, 1.0, 0.0)),
     "Z": Vector((0.0, 0.0, 1.0)),
 }
+_MAX_PER_ISLAND_COUNT = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,25 +138,322 @@ def _strip_symmetry_plane_caps(
         bm.normal_update()
 
 
+def _avg_edge_length(bm: bmesh.types.BMesh) -> float:
+    """Return average edge length of ``bm`` (sampled cleanly on very large meshes)."""
+    if not bm.edges:
+        return 0.0
+    bm.edges.ensure_lookup_table()
+    n = len(bm.edges)
+    step = max(1, n // 10000)
+    total = 0.0
+    count = 0
+    for idx in range(0, n, step):
+        length = bm.edges[idx].calc_length()
+        if math.isfinite(length) and length > 0.0:
+            total += length
+            count += 1
+    return (total / count) if count > 0 else 0.0
+
+
+def _compute_safe_max_dist(
+    bm: bmesh.types.BMesh,
+    diag: float,
+    max_dist_ratio: float = 0.08,
+) -> float:
+    """Compute thin-shell-safe projection radius ``min(max_dist_ratio * diag, 2 * avg_edge)``."""
+    base_dist = max(0.0, float(max_dist_ratio)) * diag
+    avg_edge = _avg_edge_length(bm)
+    if avg_edge > 0.0:
+        return min(base_dist, 2.0 * avg_edge)
+    return base_dist
+
+
+def _align_solver_islands_to_ref(bm: bmesh.types.BMesh, ref_bvh: BVHTree) -> None:
+    """Re-orient freshly solved QuadriFlow islands whose normals are globally inverted."""
+    if not bm.faces:
+        return
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    bm.normal_update()
+    flipped = False
+    for island_faces in _connected_face_islands(bm):
+        verts = _island_verts(island_faces)
+        if not verts:
+            continue
+        step = max(1, len(verts) // 512)
+        dot_sum = 0.0
+        hits = 0
+        for idx in range(0, len(verts), step):
+            v = verts[idx]
+            vn = v.normal
+            vn_len = vn.length
+            if vn_len <= 1e-12:
+                continue
+            hit_loc, hit_normal, _, _ = ref_bvh.find_nearest(v.co)
+            if hit_loc is None or hit_normal is None:
+                continue
+            hn_len = hit_normal.length
+            if hn_len <= 1e-12:
+                continue
+            dot_sum += hit_normal.dot(vn) / (hn_len * vn_len)
+            hits += 1
+        if hits >= 3 and (dot_sum / hits) < -0.25:
+            bmesh.ops.reverse_faces(bm, faces=island_faces)
+            flipped = True
+    if flipped:
+        bm.normal_update()
+
+
 def _project_verts_to_bvh(
     ref_bvh: BVHTree,
     verts: Iterable[bmesh.types.BMVert],
     symmetry_axes: tuple[str, ...],
     sym_snap_tol: float,
-) -> None:
-    """Project vertices onto ``ref_bvh`` while keeping symmetry seam vertices pinned."""
+    *,
+    max_dist: float | None = None,
+    min_normal_dot: float = 0.25,
+) -> int:
+    """Project vertices onto ``ref_bvh`` with distance/normal guards and symmetry pinning.
+
+    Returns the number of vertices snapped.
+    """
     sym_indices = [_AXIS_INDEX[ax] for ax in symmetry_axes if ax in _AXIS_INDEX]
+    has_max_dist = max_dist is not None and math.isfinite(max_dist) and max_dist >= 0.0
+    if has_max_dist:
+        search_dist: float | None = max(1e-9, max_dist * (1.0 + 1e-5))
+    else:
+        search_dist = None
+    snapped = 0
     for v in verts:
         if not v.is_valid:
             continue
         pinned_axes = [
             idx for idx in sym_indices if v.is_boundary and abs(v.co[idx]) <= sym_snap_tol
         ]
-        hit_loc, _, _, _ = ref_bvh.find_nearest(v.co)
-        if hit_loc is not None:
-            v.co = hit_loc.copy()
-            for idx in pinned_axes:
-                v.co[idx] = 0.0
+        if search_dist is not None:
+            hit_loc, hit_normal, _, hit_dist = ref_bvh.find_nearest(v.co, search_dist)
+        else:
+            hit_loc, hit_normal, _, hit_dist = ref_bvh.find_nearest(v.co)
+        if hit_loc is None:
+            continue
+        if has_max_dist:
+            dist = (
+                hit_dist
+                if (hit_dist is not None and math.isfinite(hit_dist))
+                else (hit_loc - v.co).length
+            )
+            if not math.isfinite(dist) or dist > max_dist:
+                continue
+        if hit_normal is not None:
+            vn = v.normal
+            hn_len = hit_normal.length
+            vn_len = vn.length
+            if hn_len > 1e-12 and vn_len > 1e-12:
+                if (hit_normal.dot(vn) / (hn_len * vn_len)) < min_normal_dot:
+                    continue
+        v.co = hit_loc.copy()
+        for idx in pinned_axes:
+            v.co[idx] = 0.0
+        snapped += 1
+    return snapped
+
+
+def _connected_face_islands(bm: bmesh.types.BMesh) -> list[list[bmesh.types.BMFace]]:
+    """Partition ``bm.faces`` into edge-connected face islands (iterative BFS)."""
+    if not bm.faces:
+        return []
+    visited: set[bmesh.types.BMFace] = set()
+    islands: list[list[bmesh.types.BMFace]] = []
+    for seed in bm.faces:
+        if seed in visited:
+            continue
+        island: list[bmesh.types.BMFace] = []
+        stack = [seed]
+        visited.add(seed)
+        while stack:
+            f = stack.pop()
+            island.append(f)
+            for e in f.edges:
+                for nf in e.link_faces:
+                    if nf not in visited:
+                        visited.add(nf)
+                        stack.append(nf)
+        islands.append(island)
+    return islands
+
+
+def _island_bounds(
+    verts: Iterable[bmesh.types.BMVert],
+) -> tuple[Vector, Vector, Vector]:
+    """Return ``(centroid, bbox_min, bbox_max)`` for a collection of vertices."""
+    cx = cy = cz = 0.0
+    min_x = min_y = min_z = math.inf
+    max_x = max_y = max_z = -math.inf
+    count = 0
+    for v in verts:
+        co = v.co
+        x, y, z = co.x, co.y, co.z
+        cx += x
+        cy += y
+        cz += z
+        if x < min_x:
+            min_x = x
+        if y < min_y:
+            min_y = y
+        if z < min_z:
+            min_z = z
+        if x > max_x:
+            max_x = x
+        if y > max_y:
+            max_y = y
+        if z > max_z:
+            max_z = z
+        count += 1
+    if count == 0:
+        zero = Vector((0.0, 0.0, 0.0))
+        return zero, zero.copy(), zero.copy()
+    inv = 1.0 / float(count)
+    return (
+        Vector((cx * inv, cy * inv, cz * inv)),
+        Vector((min_x, min_y, min_z)),
+        Vector((max_x, max_y, max_z)),
+    )
+
+
+def _island_verts(faces: list[bmesh.types.BMFace]) -> list[bmesh.types.BMVert]:
+    """Return unique valid vertices referenced by ``faces``."""
+    seen: set[bmesh.types.BMVert] = set()
+    out: list[bmesh.types.BMVert] = []
+    for f in faces:
+        for v in f.verts:
+            if v not in seen:
+                seen.add(v)
+                out.append(v)
+    return out
+
+
+def _build_island_bvh(
+    faces: list[bmesh.types.BMFace],
+    bvh_eps: float,
+) -> tuple[BVHTree, Vector, Vector, Vector]:
+    """Build a standalone BVHTree and bounds tuple for a connected face island."""
+    island_bm = bmesh.new()
+    try:
+        vmap: dict[bmesh.types.BMVert, bmesh.types.BMVert] = {}
+        for f in faces:
+            fverts = []
+            for v in f.verts:
+                nv = vmap.get(v)
+                if nv is None:
+                    nv = island_bm.verts.new(v.co)
+                    vmap[v] = nv
+                fverts.append(nv)
+            try:
+                island_bm.faces.new(fverts)
+            except ValueError:
+                pass
+        if island_bm.faces:
+            island_bm.normal_update()
+        centroid, bmin, bmax = _island_bounds(island_bm.verts)
+        bvh = BVHTree.FromBMesh(island_bm, epsilon=bvh_eps)
+        return bvh, centroid, bmin, bmax
+    finally:
+        island_bm.free()
+
+
+def safe_project_bmesh_to_ref(
+    bm: bmesh.types.BMesh,
+    ref_bm: bmesh.types.BMesh,
+    *,
+    max_dist_ratio: float = 0.08,
+    min_normal_dot: float = 0.25,
+    symmetry_axes: tuple[str, ...] = (),
+    sym_snap_tol: float = 0.0,
+    per_island: bool = True,
+) -> int:
+    """Safely project ``bm`` vertices onto ``ref_bm`` without thin-wall snapping.
+
+    Uses ``max_dist = min(max_dist_ratio * diag, 2.0 * avg_edge_len)`` (when
+    ``avg_edge_len > 0``) and requires ``hit_normal.dot(v.normal) >= min_normal_dot``
+    whenever both normals are non-zero. When ``per_island=True`` and ``ref_bm`` has
+    ``2..64`` connected islands (and ``bm`` has at least 2), each target island is
+    matched to the closest-centroid/bbox reference island BVHTree.
+
+    Returns the number of vertices snapped.
+    """
+    if not bm.verts or not ref_bm.faces:
+        return 0
+    diag = bmesh_bbox_diag(ref_bm)
+    if diag <= 1e-12:
+        return 0
+
+    bvh_eps = max(1e-9, diag * 1e-6)
+    max_dist = _compute_safe_max_dist(bm, diag, max_dist_ratio=max_dist_ratio)
+
+    if bm.faces:
+        bm.normal_update()
+    ref_bm.normal_update()
+
+    ref_bvh: BVHTree | None = None
+    island_entries: list[tuple[BVHTree, Vector, Vector, Vector]] = []
+    snapped = 0
+    try:
+        use_per_island = False
+        ref_islands: list[list[bmesh.types.BMFace]] = []
+        tgt_islands: list[list[bmesh.types.BMFace]] = []
+        if per_island:
+            ref_islands = _connected_face_islands(ref_bm)
+            if 2 <= len(ref_islands) <= _MAX_PER_ISLAND_COUNT:
+                tgt_islands = _connected_face_islands(bm)
+                if len(tgt_islands) >= 2:
+                    use_per_island = True
+
+        if use_per_island:
+            for r_faces in ref_islands:
+                island_entries.append(_build_island_bvh(r_faces, bvh_eps))
+            for t_faces in tgt_islands:
+                t_verts = _island_verts(t_faces)
+                if not t_verts:
+                    continue
+                tc, tbmin, tbmax = _island_bounds(t_verts)
+                best_bvh = island_entries[0][0]
+                best_score = math.inf
+                for r_bvh, rc, rbmin, rbmax in island_entries:
+                    score = (
+                        (tc - rc).length_squared
+                        + (tbmin - rbmin).length_squared
+                        + (tbmax - rbmax).length_squared
+                    )
+                    if score < best_score:
+                        best_score = score
+                        best_bvh = r_bvh
+                snapped += _project_verts_to_bvh(
+                    best_bvh,
+                    t_verts,
+                    symmetry_axes,
+                    sym_snap_tol,
+                    max_dist=max_dist,
+                    min_normal_dot=min_normal_dot,
+                )
+        else:
+            ref_bvh = BVHTree.FromBMesh(ref_bm, epsilon=bvh_eps)
+            snapped = _project_verts_to_bvh(
+                ref_bvh,
+                bm.verts[:],
+                symmetry_axes,
+                sym_snap_tol,
+                max_dist=max_dist,
+                min_normal_dot=min_normal_dot,
+            )
+
+        if snapped > 0 and bm.faces:
+            bm.normal_update()
+        return snapped
+    finally:
+        for r_bvh, _, _, _ in island_entries:
+            del r_bvh
+        island_entries.clear()
+        if ref_bvh is not None:
+            del ref_bvh
 
 
 def _clean_poles_and_degenerates(
@@ -213,7 +511,16 @@ def _clean_poles_and_degenerates(
                 use_axis_z=True,
             )
         if ref_bvh is not None:
-            _project_verts_to_bvh(ref_bvh, high_poles, symmetry_axes, sym_snap_tol)
+            if bm.faces:
+                bm.normal_update()
+            _project_verts_to_bvh(
+                ref_bvh,
+                high_poles,
+                symmetry_axes,
+                sym_snap_tol,
+                max_dist=_compute_safe_max_dist(bm, diag),
+                min_normal_dot=0.25,
+            )
 
     if bm.faces:
         bm.normal_update()
@@ -397,6 +704,7 @@ def remesh_organic_bmesh(
     try:
         ref_bm.verts.ensure_lookup_table()
         ref_bm.faces.ensure_lookup_table()
+        ref_bm.normal_update()
         diag = bmesh_bbox_diag(ref_bm)
         bvh_eps = max(1e-9, diag * 1e-6)
         ref_bvh = BVHTree.FromBMesh(ref_bm, epsilon=bvh_eps) if diag > 1e-12 else None
@@ -442,9 +750,51 @@ def remesh_organic_bmesh(
                         weld_distance=cfg.symmetry.weld_distance,
                     )
 
+                if ref_bvh is not None and bm.faces:
+                    _align_solver_islands_to_ref(bm, ref_bvh)
+
                 sym_snap_tol = max(weld_distance_epsilon(diag), cfg.symmetry.weld_distance)
                 if cfg.shrinkwrap_project and ref_bvh is not None and bm.verts:
-                    _project_verts_to_bvh(ref_bvh, bm.verts[:], symmetry_axes, sym_snap_tol)
+                    if bm.faces:
+                        bm.normal_update()
+                    safe_max_dist = _compute_safe_max_dist(bm, diag)
+                    if symmetry_axes:
+                        sym_indices = [_AXIS_INDEX[ax] for ax in symmetry_axes if ax in _AXIS_INDEX]
+                        seam_plane_tol = max(1e-6, weld_distance_epsilon(diag))
+                        seam_verts = [
+                            v
+                            for v in bm.verts
+                            if (v.is_boundary and any(abs(v.co[idx]) <= sym_snap_tol for idx in sym_indices))
+                            or any(abs(v.co[idx]) <= seam_plane_tol for idx in sym_indices)
+                        ]
+                        seam_set = set(seam_verts)
+                        body_verts = [v for v in bm.verts if v not in seam_set]
+                        _project_verts_to_bvh(
+                            ref_bvh,
+                            body_verts,
+                            symmetry_axes,
+                            sym_snap_tol,
+                            max_dist=safe_max_dist,
+                            min_normal_dot=0.25,
+                        )
+                        if seam_verts:
+                            _project_verts_to_bvh(
+                                ref_bvh,
+                                seam_verts,
+                                symmetry_axes,
+                                sym_snap_tol,
+                                max_dist=safe_max_dist,
+                                min_normal_dot=-1.0,
+                            )
+                    else:
+                        _project_verts_to_bvh(
+                            ref_bvh,
+                            bm.verts[:],
+                            symmetry_axes,
+                            sym_snap_tol,
+                            max_dist=safe_max_dist,
+                            min_normal_dot=0.25,
+                        )
                     if bm.faces:
                         bm.normal_update()
 

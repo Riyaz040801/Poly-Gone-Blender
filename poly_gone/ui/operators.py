@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 import textwrap
 from typing import Any, Callable
 
 import bmesh
 import bpy
-from bpy.props import BoolProperty, EnumProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 from bpy.types import Operator
 import numpy as np
 
 from ..core.audit import MeshAuditReport, audit_mesh
 from ..core.occlusion import cull_occluded_object
+from ..core.rearrange import (
+    RearrangeConfig,
+    RearrangeReport,
+    rearrange_mesh_object,
+)
 from ..core.repair import RepairConfig, repair_mesh_object
 from ..core.separate import (
     MergeConfig,
@@ -199,7 +205,43 @@ def _populate_audit_state(context: bpy.types.Context, report: MeshAuditReport) -
     state.health_score = report.health_score
 
 
-def _populate_optimize_state(context: bpy.types.Context, report: OptimizePipelineReport) -> None:
+def _fmt_compact_tris(count: int) -> str:
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.2f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}K"
+    return f"{count:,}"
+
+
+def _format_goal_summary(
+    initial_tris: int,
+    final_tris: int,
+    *,
+    topology_goal: str,
+    quad_ratio_pct: float,
+    face_count: int,
+    ngon_count: int,
+    max_error_pct: float,
+) -> str:
+    goal = str(topology_goal or "LEGACY").upper()
+    src = _fmt_compact_tris(initial_tris)
+    dst = _fmt_compact_tris(final_tris)
+    if goal == "CLEAN_QUADS":
+        return f"{src} -> {dst} | {quad_ratio_pct:.0f}% Quads"
+    if goal == "KEEP_FLAT":
+        return f"{src} -> {dst} | {face_count:,} Flat Panels ({ngon_count:,} N-gons)"
+    if goal == "ULTRA_LOW":
+        return f"{src} -> {dst} | Game Tris"
+    delta_pct = ((final_tris - initial_tris) / initial_tris) * 100.0 if initial_tris > 0 else 0.0
+    return f"{initial_tris:,} -> {final_tris:,} ({delta_pct:+.1f}%) | Dev: {max_error_pct:.2f}%"
+
+
+def _populate_optimize_state(
+    context: bpy.types.Context,
+    report: OptimizePipelineReport,
+    *,
+    face_count: int | None = None,
+) -> None:
     opt_state = context.scene.poly_gone_opt
     opt_state.has_result = True
     opt_state.object_name = report.object_name
@@ -226,14 +268,81 @@ def _populate_optimize_state(context: bpy.types.Context, report: OptimizePipelin
         opt_state.hard_surface_pct = 50.0
     opt_state.coarse_funnel_used = report.coarse_funnel_used
     opt_state.proxy_ref_tris = report.proxy_ref_tris
+    opt_state.topology_goal = str(getattr(report, "topology_goal", "LEGACY") or "LEGACY")
+    raw_val4 = getattr(report, "val4_ratio", None)
+    opt_state.val4_ratio = -1.0 if raw_val4 is None else float(raw_val4)
+    opt_state.pole_6p = int(getattr(report, "pole_6p", 0))
+    opt_state.pole_6p_ratio = float(getattr(report, "pole_6p_ratio", 0.0))
+    opt_state.sliver_ratio = float(getattr(report, "sliver_ratio", 0.0))
+    opt_state.folded_quad_count = int(getattr(report, "folded_quad_count", 0))
+    opt_state.ngon_count = int(getattr(report, "ngon_count", 0))
+
+    resolved_faces = int(face_count) if face_count is not None else 0
+    if resolved_faces <= 0:
+        obj = bpy.data.objects.get(report.object_name)
+        if obj is not None and obj.type == "MESH" and obj.data is not None:
+            resolved_faces = len(obj.data.polygons)
+    opt_state.face_count = resolved_faces
+
     opt_state.warnings_text = "; ".join(report.warnings) if report.warnings else ""
-    if report.initial_tris > 0:
-        delta_pct = ((report.final_tris - report.initial_tris) / report.initial_tris) * 100.0
-    else:
-        delta_pct = 0.0
-    opt_state.summary_text = (
-        f"{report.initial_tris:,} -> {report.final_tris:,} ({delta_pct:+.1f}%) | "
-        f"Dev: {opt_state.max_error_pct:.2f}%"
+    opt_state.summary_text = _format_goal_summary(
+        report.initial_tris,
+        report.final_tris,
+        topology_goal=opt_state.topology_goal,
+        quad_ratio_pct=opt_state.quad_ratio,
+        face_count=opt_state.face_count,
+        ngon_count=opt_state.ngon_count,
+        max_error_pct=opt_state.max_error_pct,
+    )
+
+
+def _populate_rearrange_state(
+    context: bpy.types.Context,
+    report: RearrangeReport,
+    *,
+    initial_tris: int,
+    final_tris: int,
+) -> None:
+    after = report.after_metrics
+    opt_state = context.scene.poly_gone_opt
+    opt_state.has_result = True
+    opt_state.object_name = report.object_name
+    opt_state.initial_tris = int(initial_tris)
+    opt_state.final_tris = int(final_tris)
+    opt_state.culled_faces = 0
+    opt_state.culled_islands = 0
+    opt_state.manifold_repaired = False
+    opt_state.budget_met = bool(report.success)
+    opt_state.mean_error_pct = 0.0
+    opt_state.max_error_pct = (
+        float(after.max_error_pct) if math.isfinite(after.max_error_pct) else 0.0
+    )
+    opt_state.engine_used = report.mode_used
+    opt_state.backend_used = report.backend_used
+    opt_state.quad_ratio = float(after.quad_ratio) * 100.0
+    opt_state.coarse_funnel_used = False
+    opt_state.proxy_ref_tris = 0
+
+    goal = "KEEP_FLAT" if report.mode_used == "REBUILD_FLAT" else "CLEAN_QUADS"
+    opt_state.topology_goal = goal
+    opt_state.val4_ratio = -1.0 if after.val4_ratio is None else float(after.val4_ratio)
+    opt_state.pole_6p = int(after.pole_6p)
+    opt_state.pole_6p_ratio = float(after.pole_6p_ratio)
+    opt_state.sliver_ratio = float(after.sliver_ratio)
+    opt_state.folded_quad_count = int(after.folded_quad_count)
+    opt_state.ngon_count = int(after.ngon_count)
+    opt_state.face_count = int(after.face_count)
+
+    combined_warnings = (*report.warnings, *report.uv_warnings)
+    opt_state.warnings_text = "; ".join(combined_warnings) if combined_warnings else ""
+    opt_state.summary_text = _format_goal_summary(
+        initial_tris,
+        final_tris,
+        topology_goal=goal,
+        quad_ratio_pct=opt_state.quad_ratio,
+        face_count=opt_state.face_count,
+        ngon_count=opt_state.ngon_count,
+        max_error_pct=opt_state.max_error_pct,
     )
 
 
@@ -938,8 +1047,13 @@ class POLYGONE_OT_optimize_budget(Operator):
             self.report({"ERROR"}, "Optimization finished without a report")
             return {"CANCELLED"}
 
-        _populate_optimize_state(context, report)
         target_obj = bpy.data.objects.get(self._target_obj_name) or _active_mesh_object(context)
+        face_count = (
+            len(target_obj.data.polygons)
+            if (target_obj is not None and target_obj.type == "MESH" and target_obj.data is not None)
+            else None
+        )
+        _populate_optimize_state(context, report, face_count=face_count)
         if target_obj is not None:
             _refresh_overlay_if_enabled(context, target_obj)
         _push_undo_safe("Poly Gone Optimize")
@@ -970,7 +1084,8 @@ class POLYGONE_OT_optimize_budget(Operator):
             source_tris=src_tris,
         )
         report = run_optimize_pipeline(context, obj, cfg)
-        _populate_optimize_state(context, report)
+        face_count = len(obj.data.polygons) if obj.data is not None else None
+        _populate_optimize_state(context, report, face_count=face_count)
 
         if settings.show_overlay:
             _refresh_overlay_if_enabled(context, obj)
@@ -985,6 +1100,93 @@ class POLYGONE_OT_optimize_budget(Operator):
             f"{report.initial_tris:,} -> {report.final_tris:,} tris | "
             f"Quads: {report.quad_ratio * 100.0:.1f}% | "
             f"Culled: {opt_state.culled_faces} faces | Max Drift: {opt_state.max_error_pct:.2f}%",
+        )
+        return {"FINISHED"}
+
+
+class POLYGONE_OT_rearrange_topo(Operator):
+    """Rebuild and clean topology on the active mesh using safe surface projection"""
+
+    bl_idname = "poly_gone.rearrange_topo"
+    bl_label = "Rearrange Topo"
+    bl_options = {"REGISTER", "UNDO"}
+
+    mode: EnumProperty(
+        name="Rearrange Mode",
+        description="Optional override for Rearrange Topo mode (defaults to scene setting)",
+        items=[
+            ("DEFAULT", "Use Settings", "Use the Rearrange Mode configured in scene settings"),
+            ("CLEAN_QUADS", "Clean Quads", "Rebuild clean quad flow aligned to sharp creases and borders"),
+            ("REBUILD_FLAT", "Rebuild Flat", "Dissolve redundant diagonals on flat panels with zero drift"),
+            ("SMOOTH_REFLOW", "Smooth Re-Flow", "Voxel remesh, smooth, and quad-reflow closed meshes"),
+        ],
+        default="DEFAULT",
+        options={"SKIP_SAVE"},
+    )
+    target_faces: IntProperty(
+        name="Target Faces",
+        description="Optional face count override (0 keeps current triangulated density)",
+        default=0,
+        min=0,
+        soft_max=500000,
+        options={"SKIP_SAVE"},
+    )
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _active_mesh_object(context) is not None and not get_progress_state().active
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        obj = _active_mesh_object(context)
+        if obj is None:
+            self.report({"WARNING"}, "Select a Mesh object to rearrange")
+            return {"CANCELLED"}
+
+        settings = context.scene.poly_gone
+        resolved_mode = (
+            str(settings.rearrange_mode).upper()
+            if self.mode == "DEFAULT"
+            else str(self.mode).upper()
+        )
+        initial_tris = _count_mesh_tris_fast(obj)
+
+        cfg = RearrangeConfig(
+            mode=resolved_mode,
+            target_faces=int(self.target_faces),
+            crease_angle_rad=float(settings.crease_angle),
+            project_to_backup=bool(settings.project_to_backup),
+            max_deviation_pct=max(float(settings.max_deviation_pct), 2.5),
+            quadwild_executable=_get_quadwild_executable(context),
+        )
+        report = rearrange_mesh_object(context, obj, cfg)
+        final_tris = _count_mesh_tris_fast(obj)
+
+        _populate_rearrange_state(
+            context,
+            report,
+            initial_tris=initial_tris,
+            final_tris=final_tris,
+        )
+        _refresh_overlay_if_enabled(context, obj)
+
+        for warn in report.warnings:
+            self.report({"WARNING"}, warn)
+        for warn in report.uv_warnings:
+            self.report({"WARNING"}, warn)
+
+        if not report.success:
+            if not report.warnings and not report.uv_warnings:
+                self.report({"WARNING"}, f"Rearrange Topo kept original mesh for {obj.name}")
+            return {"CANCELLED"}
+
+        _push_undo_safe("Poly Gone Rearrange Topo")
+        after = report.after_metrics
+        val4_str = "N/A" if after.val4_ratio is None else f"{after.val4_ratio * 100.0:.1f}%"
+        self.report(
+            {"INFO"},
+            f"Poly Gone Rearrange Topo ({report.object_name}, {report.mode_used}/{report.backend_used}): "
+            f"{initial_tris:,} -> {final_tris:,} tris | "
+            f"Q: {after.quad_ratio * 100.0:.1f}% | val4: {val4_str}",
         )
         return {"FINISHED"}
 
@@ -1403,7 +1605,9 @@ class POLYGONE_OT_batch_optimize(Operator):
 
         qw_exe = _get_quadwild_executable(context)
         alloc_mode = str(settings.batch_budget_mode).upper()
-        if alloc_mode == "PER_OBJECT" and settings.budget_input_mode == "RATIO":
+        if alloc_mode == "PER_OBJECT" and (
+            settings.budget_input_mode == "RATIO" or settings.ui_mode == "SIMPLE"
+        ):
             total_init = 0
             total_final = 0
             succeeded = 0
@@ -1601,6 +1805,7 @@ _CLASSES = (
     POLYGONE_OT_repair_mesh,
     POLYGONE_OT_cull_occluded,
     POLYGONE_OT_optimize_budget,
+    POLYGONE_OT_rearrange_topo,
     POLYGONE_OT_backup_snapshot,
     POLYGONE_OT_restore_backup,
     POLYGONE_OT_toggle_overlay,

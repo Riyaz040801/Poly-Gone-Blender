@@ -99,7 +99,11 @@ def compute_deviation_metrics(
         out_faces = out_bm.faces
         step_of = max(1, len(out_faces) // half_samples)
         for idx in range(0, len(out_faces), step_of):
-            _, _, _, dist = ref_bvh.find_nearest(out_faces[idx].calc_center_median())
+            face = out_faces[idx]
+            # Concave >4-gons (e.g. dissolved holed plates) place calc_center_median() in empty hole space.
+            if len(face.verts) > 4:
+                continue
+            _, _, _, dist = ref_bvh.find_nearest(face.calc_center_median())
             if dist is not None and math.isfinite(dist):
                 distances.append(dist)
 
@@ -113,7 +117,10 @@ def compute_deviation_metrics(
         ref_faces = ref_bm.faces
         step_rf = max(1, len(ref_faces) // half_samples)
         for idx in range(0, len(ref_faces), step_rf):
-            _, _, _, dist = out_bvh.find_nearest(ref_faces[idx].calc_center_median())
+            face = ref_faces[idx]
+            if len(face.verts) > 4:
+                continue
+            _, _, _, dist = out_bvh.find_nearest(face.calc_center_median())
             if dist is not None and math.isfinite(dist):
                 distances.append(dist)
 

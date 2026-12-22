@@ -9,6 +9,7 @@ import numpy as np
 from ..pipeline.runner import (
     BACKUP_PROP_KEY,
     ENGINE_OVERRIDE_PROP_KEY,
+    SOURCE_PROP_KEY,
     SPLIT_COLLECTION_PROP_KEY,
     SPLIT_SOURCE_PROP_KEY,
 )
@@ -25,7 +26,7 @@ _ENGINE_LABELS = {
 def _fmt_compact_count(count: int) -> str:
     if count >= 1_000_000:
         return f"{count / 1_000_000:.2f}M"
-    if count >= 10_000:
+    if count >= 1_000:
         return f"{count / 1_000:.1f}K"
     return f"{count:,}"
 
@@ -74,6 +75,87 @@ def _has_restore_target(obj: bpy.types.Object | None) -> bool:
     )
 
 
+def _has_owned_backup(obj: bpy.types.Object | None) -> bool:
+    if obj is None or obj.type != "MESH":
+        return False
+    backup_name = obj.get(BACKUP_PROP_KEY)
+    if not backup_name:
+        return False
+    backup_obj = bpy.data.objects.get(backup_name)
+    return backup_obj is not None and backup_obj.get(SOURCE_PROP_KEY) == obj.name
+
+
+def _get_addon_preferences(context: bpy.types.Context) -> bpy.types.AddonPreferences | None:
+    addon_key = (__package__ or "poly_gone.ui").rsplit(".", 1)[0]
+    prefs_map = getattr(context, "preferences", None)
+    if prefs_map is None:
+        return None
+    entry = prefs_map.addons.get(addon_key)
+    if entry is None:
+        return None
+    return entry.preferences
+
+
+def _format_easy_result_line(opt: bpy.types.PropertyGroup, mesh_obj: bpy.types.Object | None) -> str:
+    goal = str(getattr(opt, "topology_goal", "CLEAN_QUADS") or "CLEAN_QUADS").upper()
+    src = _fmt_compact_count(int(opt.initial_tris))
+    dst = _fmt_compact_count(int(opt.final_tris))
+    if goal == "KEEP_FLAT":
+        faces = int(getattr(opt, "face_count", 0))
+        ngons = int(getattr(opt, "ngon_count", 0))
+        line = f"{src} -> {dst} | {faces:,} Flat Panels ({ngons:,} N-gons)"
+    elif goal == "ULTRA_LOW":
+        line = f"{src} -> {dst} | Game Tris"
+    else:
+        line = f"{src} -> {dst} | {opt.quad_ratio:.0f}% Quads"
+    if mesh_obj is not None and opt.object_name and opt.object_name != mesh_obj.name:
+        line = f"[{opt.object_name}] {line}"
+    return line
+
+
+def _draw_progress_card(layout: bpy.types.UILayout, progress: object) -> None:
+    prog_box = layout.box()
+    prog_box.label(text=progress.title or "Poly Gone — Processing...", icon="TIME")
+    if progress.stage_total > 1 and progress.stage_index > 0:
+        stage_txt = f"Stage {progress.stage_index}/{progress.stage_total}: {progress.stage_label}"
+    else:
+        stage_txt = progress.stage_label or "Working..."
+    if progress.detail:
+        stage_txt = f"{stage_txt} — {progress.detail}"
+    prog_box.label(text=stage_txt)
+    pct = int(round(max(0.0, min(1.0, progress.fraction)) * 100.0))
+    _draw_kv_row(
+        prog_box,
+        f"{pct}% ({progress.elapsed_sec:.1f}s)",
+        "ESC to cancel",
+        factor=0.52,
+        icon="CANCEL",
+    )
+
+
+def _draw_heavy_mesh_banner(
+    layout: bpy.types.UILayout,
+    tri_count: int,
+    threshold_tris: int,
+    *,
+    is_busy: bool,
+) -> None:
+    warn_box = layout.box()
+    warn_box.alert = True
+    warn_box.label(
+        text=f"Heavy mesh ({_fmt_compact_count(tri_count)} tris > {_fmt_compact_count(threshold_tris)})",
+        icon="ERROR",
+    )
+    warn_box.label(text="Separate into parts for faster, cleaner results.")
+    sep_row = warn_box.row(align=True)
+    sep_row.enabled = not is_busy
+    sep_row.operator(
+        "poly_gone.separate_mesh",
+        text="Separate Mesh into Parts",
+        icon="OUTLINER_COLLECTION",
+    )
+
+
 class POLYGONE_PT_main(Panel):
     """Overview and primary actions N-Panel for Poly Gone."""
 
@@ -82,6 +164,7 @@ class POLYGONE_PT_main(Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Poly Gone"
+    bl_order = 0
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
@@ -91,120 +174,194 @@ class POLYGONE_PT_main(Panel):
         obj = context.active_object
         mesh_obj = obj if (obj is not None and obj.type == "MESH" and obj.data is not None) else None
         progress = get_progress_state().snapshot()
+        tri_count = _read_mesh_tri_count_readonly(mesh_obj.data) if mesh_obj is not None else 0
+        is_heavy = mesh_obj is not None and tri_count > settings.large_mesh_threshold_tris
 
         if progress.active:
-            prog_box = layout.box()
-            prog_box.label(text=progress.title or "Poly Gone — Processing...", icon="TIME")
-            if progress.stage_total > 1 and progress.stage_index > 0:
-                stage_txt = f"Stage {progress.stage_index}/{progress.stage_total}: {progress.stage_label}"
-            else:
-                stage_txt = progress.stage_label or "Working..."
-            if progress.detail:
-                stage_txt = f"{stage_txt} — {progress.detail}"
-            prog_box.label(text=stage_txt)
-            pct = int(round(max(0.0, min(1.0, progress.fraction)) * 100.0))
-            _draw_kv_row(
-                prog_box,
-                f"{pct}% ({progress.elapsed_sec:.1f}s)",
-                "ESC to cancel",
-                factor=0.52,
-                icon="CANCEL",
-            )
+            _draw_progress_card(layout, progress)
 
-        # Active Mesh Status Card
-        card = layout.box()
-        if mesh_obj is None:
-            card.label(text="No Active Mesh Selected", icon="OBJECT_DATAMODE")
-            tri_count = 0
+        if settings.ui_mode == "SIMPLE":
+            _draw_main_simple(layout, settings, opt, mesh_obj, tri_count, is_heavy, progress)
         else:
-            override = str(mesh_obj.get(ENGINE_OVERRIDE_PROP_KEY, "") or "").upper()
-            eff_mode = override if override in _ENGINE_LABELS else settings.engine_mode
-            badge = _ENGINE_LABELS.get(eff_mode, eff_mode)
-            header = card.split(factor=0.62, align=True)
-            header.label(text=mesh_obj.name, icon="MESH_DATA")
-            badge_row = header.row(align=True)
-            badge_row.alignment = "RIGHT"
-            badge_row.label(text=badge)
+            _draw_main_advanced(layout, settings, audit, opt, mesh_obj, tri_count, is_heavy, progress)
 
-            tri_count = _read_mesh_tri_count_readonly(mesh_obj.data)
-            is_heavy = tri_count > settings.large_mesh_threshold_tris
+
+def _draw_main_simple(
+    layout: bpy.types.UILayout,
+    settings: bpy.types.PropertyGroup,
+    opt: bpy.types.PropertyGroup,
+    mesh_obj: bpy.types.Object | None,
+    tri_count: int,
+    is_heavy: bool,
+    progress: object,
+) -> None:
+    # Compact Header Card
+    header_box = layout.box()
+    if mesh_obj is None:
+        header_box.label(text="No Active Mesh Selected", icon="OBJECT_DATAMODE")
+    else:
+        split = header_box.split(factor=0.60, align=True)
+        split.label(text=mesh_obj.name, icon="MESH_DATA")
+        count_row = split.row(align=True)
+        count_row.alignment = "RIGHT"
+        count_row.label(
+            text=f"Mesh: {_fmt_compact_count(tri_count)}",
+            icon="ERROR" if is_heavy else "NONE",
+        )
+
+    if is_heavy:
+        _draw_heavy_mesh_banner(
+            layout,
+            tri_count,
+            settings.large_mesh_threshold_tris,
+            is_busy=progress.active,
+        )
+
+    # Controls block (dimmed when busy, keeping progress card above bright)
+    ctrl = layout.column(align=False)
+    ctrl.enabled = not progress.active
+
+    # 1. Shape Type
+    shape_col = ctrl.column(align=True)
+    shape_col.label(text="1. Shape Type")
+    shape_row = shape_col.row(align=True)
+    shape_row.prop_enum(settings, "engine_mode", "HARD_SURFACE", text="Hard-Surface")
+    shape_row.prop_enum(settings, "engine_mode", "ORGANIC", text="Organic")
+    shape_row.prop_enum(settings, "engine_mode", "HYBRID_AUTO", text="Auto")
+
+    # 2. Goal + Detail
+    goal_col = ctrl.column(align=True)
+    goal_col.label(text="2. Goal")
+    goal_row = goal_col.row(align=True)
+    goal_row.prop(settings, "topology_goal", expand=True)
+
+    detail_row = goal_col.row(align=True)
+    detail_row.label(text="Detail:")
+    detail_btns = detail_row.row(align=True)
+    detail_btns.prop(settings, "quality_level", expand=True)
+
+    # 3. Primary CTA
+    cta_row = ctrl.row(align=True)
+    cta_row.scale_y = 1.5
+    cta_row.operator(
+        "poly_gone.optimize_budget",
+        text="Optimize & Clean Topo",
+        icon="MOD_REMESH",
+    )
+
+    # 4. Rescue Row
+    rescue_row = ctrl.row(align=True)
+    rescue_row.operator(
+        "poly_gone.rearrange_topo",
+        text="Rearrange Topo",
+        icon="FILE_REFRESH",
+    )
+    restore_row = rescue_row.row(align=True)
+    restore_row.enabled = (not progress.active) and _has_restore_target(mesh_obj)
+    restore_row.operator(
+        "poly_gone.restore_backup",
+        text="Restore Original",
+        icon="LOOP_BACK",
+    )
+
+    # Goal-Aware Last Result Line
+    if opt.has_result:
+        res_box = layout.box()
+        res_box.label(
+            text=_format_easy_result_line(opt, mesh_obj),
+            icon="CHECKMARK" if opt.budget_met else "INFO",
+        )
+
+
+def _draw_main_advanced(
+    layout: bpy.types.UILayout,
+    settings: bpy.types.PropertyGroup,
+    audit: bpy.types.PropertyGroup,
+    opt: bpy.types.PropertyGroup,
+    mesh_obj: bpy.types.Object | None,
+    tri_count: int,
+    is_heavy: bool,
+    progress: object,
+) -> None:
+    # Active Mesh Status Card
+    card = layout.box()
+    if mesh_obj is None:
+        card.label(text="No Active Mesh Selected", icon="OBJECT_DATAMODE")
+    else:
+        override = str(mesh_obj.get(ENGINE_OVERRIDE_PROP_KEY, "") or "").upper()
+        eff_mode = override if override in _ENGINE_LABELS else settings.engine_mode
+        badge = _ENGINE_LABELS.get(eff_mode, eff_mode)
+        header = card.split(factor=0.62, align=True)
+        header.label(text=mesh_obj.name, icon="MESH_DATA")
+        badge_row = header.row(align=True)
+        badge_row.alignment = "RIGHT"
+        badge_row.label(text=badge)
+
+        _draw_kv_row(
+            card,
+            "Triangles:",
+            f"{tri_count:,}",
+            factor=0.48,
+            icon="ERROR" if is_heavy else "NONE",
+        )
+
+        if audit.has_result and audit.object_name == mesh_obj.name:
+            topo_val = f"N-Gons: {audit.ngon_faces} | NM: {audit.non_manifold_edges}"
+        else:
+            topo_val = f"Faces: {len(mesh_obj.data.polygons):,} | Verts: {len(mesh_obj.data.vertices):,}"
+        _draw_kv_row(card, "Topology:", topo_val, factor=0.40)
+
+        if opt.has_result:
+            res_val = opt.summary_text or _format_easy_result_line(opt, mesh_obj)
+            if opt.object_name and opt.object_name != mesh_obj.name and not res_val.startswith("["):
+                res_val = f"[{opt.object_name}] {res_val}"
             _draw_kv_row(
                 card,
-                "Triangles:",
-                f"{tri_count:,}",
-                factor=0.48,
-                icon="ERROR" if is_heavy else "NONE",
+                "Last Result:",
+                res_val,
+                factor=0.38,
+                icon="CHECKMARK" if opt.budget_met else "INFO",
             )
 
-            if audit.has_result and audit.object_name == mesh_obj.name:
-                topo_val = f"N-Gons: {audit.ngon_faces} | NM: {audit.non_manifold_edges}"
-            else:
-                topo_val = f"Faces: {len(mesh_obj.data.polygons):,} | Verts: {len(mesh_obj.data.vertices):,}"
-            _draw_kv_row(card, "Topology:", topo_val, factor=0.40)
+        if is_heavy:
+            _draw_heavy_mesh_banner(
+                layout,
+                tri_count,
+                settings.large_mesh_threshold_tris,
+                is_busy=progress.active,
+            )
 
-            if opt.has_result:
-                res_val = opt.summary_text or (
-                    f"{_fmt_compact_count(opt.initial_tris)} -> {_fmt_compact_count(opt.final_tris)} "
-                    f"| Dev: {opt.max_error_pct:.2f}%"
-                )
-                if opt.object_name != mesh_obj.name:
-                    res_val = f"[{opt.object_name}] {res_val}"
-                _draw_kv_row(
-                    card,
-                    "Last Result:",
-                    res_val,
-                    factor=0.38,
-                    icon="CHECKMARK" if opt.budget_met else "INFO",
-                )
+    # Target & Preset Strip
+    setup_box = layout.box()
+    setup_box.enabled = not progress.active
+    setup_box.prop(settings, "preset")
 
-            if is_heavy:
-                warn_box = layout.box()
-                warn_box.alert = True
-                warn_box.label(
-                    text=(
-                        f"Heavy mesh ({_fmt_compact_count(tri_count)} tris > "
-                        f"{_fmt_compact_count(settings.large_mesh_threshold_tris)})"
-                    ),
-                    icon="ERROR",
-                )
-                warn_box.label(text="Separate parts or use Coarse-to-Fine.")
-                sep_row = warn_box.row(align=True)
-                sep_row.enabled = not progress.active
-                sep_row.operator(
-                    "poly_gone.separate_mesh",
-                    text="Separate Mesh into Parts",
-                    icon="OUTLINER_COLLECTION",
-                )
+    mode_row = setup_box.row(align=True)
+    mode_row.prop(settings, "budget_input_mode", expand=True)
 
-        # Target & Preset Strip
-        setup_box = layout.box()
-        setup_box.enabled = not progress.active
-        setup_box.prop(settings, "preset")
+    if settings.budget_input_mode == "TRIS":
+        setup_box.prop(settings, "target_tris")
+    else:
+        setup_box.prop(settings, "target_ratio")
+        if mesh_obj is not None and tri_count > 0:
+            est_target = max(12, int(round(tri_count * settings.target_ratio)))
+            _draw_kv_row(setup_box, "Resolved Target:", f"~{est_target:,} tris", factor=0.52)
 
-        mode_row = setup_box.row(align=True)
-        mode_row.prop(settings, "budget_input_mode", expand=True)
+    setup_box.prop(settings, "engine_mode")
 
-        if settings.budget_input_mode == "TRIS":
-            setup_box.prop(settings, "target_tris")
-        else:
-            setup_box.prop(settings, "target_ratio")
-            if mesh_obj is not None and tri_count > 0:
-                est_target = max(12, int(round(tri_count * settings.target_ratio)))
-                _draw_kv_row(setup_box, "Resolved Target:", f"~{est_target:,} tris", factor=0.52)
+    # Primary CTA Row
+    cta_row = layout.row(align=True)
+    cta_row.scale_y = 1.4
+    cta_row.enabled = not progress.active
+    cta_row.operator("poly_gone.audit_mesh", text="Audit", icon="VIEWZOOM")
+    cta_row.operator("poly_gone.optimize_budget", text="Optimize", icon="MOD_DECIM")
 
-        setup_box.prop(settings, "engine_mode")
-
-        # Primary CTA Row
-        cta_row = layout.row(align=True)
-        cta_row.scale_y = 1.4
-        cta_row.enabled = not progress.active
-        cta_row.operator("poly_gone.audit_mesh", text="Audit", icon="VIEWZOOM")
-        cta_row.operator("poly_gone.optimize_budget", text="Optimize", icon="MOD_DECIM")
-
-        if _has_restore_target(mesh_obj):
-            rb_row = layout.row(align=True)
-            rb_row.enabled = not progress.active
-            rb_row.operator("poly_gone.restore_backup", text="Restore Original", icon="LOOP_BACK")
+    rescue_row = layout.row(align=True)
+    rescue_row.enabled = not progress.active
+    rescue_row.operator("poly_gone.rearrange_topo", text="Rearrange Topo", icon="FILE_REFRESH")
+    restore_row = rescue_row.row(align=True)
+    restore_row.enabled = (not progress.active) and _has_restore_target(mesh_obj)
+    restore_row.operator("poly_gone.restore_backup", text="Restore Original", icon="LOOP_BACK")
 
 
 class POLYGONE_PT_diagnostics(Panel):
@@ -216,6 +373,7 @@ class POLYGONE_PT_diagnostics(Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Poly Gone"
+    bl_order = 10
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context: bpy.types.Context) -> None:
@@ -223,6 +381,11 @@ class POLYGONE_PT_diagnostics(Panel):
         audit = context.scene.poly_gone_audit
         opt = context.scene.poly_gone_opt
         obj = context.active_object
+        progress = get_progress_state().snapshot()
+
+        audit_row = layout.row(align=True)
+        audit_row.enabled = not progress.active
+        audit_row.operator("poly_gone.audit_mesh", text="Audit Mesh", icon="VIEWZOOM")
 
         if not audit.has_result and not opt.has_result:
             layout.label(text="Run Audit or Optimize for metrics.", icon="INFO")
@@ -239,6 +402,20 @@ class POLYGONE_PT_diagnostics(Panel):
             )
 
         grid = layout.box()
+        if opt.has_result:
+            val4_txt = "N/A" if opt.val4_ratio < 0.0 else f"{opt.val4_ratio * 100.0:.1f}%"
+            _draw_kv_row(grid, "Q%:", f"{opt.quad_ratio:.1f}%", factor=0.52)
+            _draw_kv_row(grid, "val4%:", val4_txt, factor=0.52)
+            _draw_kv_row(
+                grid,
+                "6+ Poles:",
+                f"{opt.pole_6p:,} ({opt.pole_6p_ratio * 100.0:.1f}%)",
+                factor=0.52,
+            )
+            _draw_kv_row(grid, "Slivers %:", f"{opt.sliver_ratio * 100.0:.1f}%", factor=0.52)
+            _draw_kv_row(grid, "Folded Quads:", f"{opt.folded_quad_count:,}", factor=0.52)
+            _draw_kv_row(grid, "N-gons:", f"{opt.ngon_count:,}", factor=0.52)
+
         if audit.has_result:
             _draw_kv_row(grid, "Islands:", f"{audit.island_count:,}", factor=0.52)
             _draw_kv_row(grid, "Non-Manifold:", f"{audit.non_manifold_edges:,}", factor=0.52)
@@ -251,7 +428,6 @@ class POLYGONE_PT_diagnostics(Panel):
             hs_pct = opt.hard_surface_pct
             org_pct = max(0.0, 100.0 - hs_pct)
             _draw_kv_row(grid, "Hard / Organic:", f"{hs_pct:.0f}% / {org_pct:.0f}%", factor=0.52)
-            _draw_kv_row(grid, "Quad %:", f"{opt.quad_ratio:.1f}%", factor=0.52)
             _draw_kv_row(
                 grid,
                 "Hausdorff Max / Mean:",
@@ -271,8 +447,13 @@ class POLYGONE_PT_diagnostics(Panel):
                 factor=0.52,
             )
         elif audit.has_result:
-            _draw_kv_row(grid, "Quad %:", f"{audit.quad_ratio:.1f}%", factor=0.52)
-            _draw_kv_row(grid, "Sharp / Coplanar:", f"{audit.sharp_edges:,} / {audit.coplanar_redundant_edges:,}", factor=0.52)
+            _draw_kv_row(grid, "Q%:", f"{audit.quad_ratio:.1f}%", factor=0.52)
+            _draw_kv_row(
+                grid,
+                "Sharp / Coplanar:",
+                f"{audit.sharp_edges:,} / {audit.coplanar_redundant_edges:,}",
+                factor=0.52,
+            )
 
 
 class POLYGONE_PT_separator(Panel):
@@ -284,6 +465,7 @@ class POLYGONE_PT_separator(Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Poly Gone"
+    bl_order = 20
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context: bpy.types.Context) -> None:
@@ -330,15 +512,34 @@ class POLYGONE_PT_advanced(Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Poly Gone"
+    bl_order = 30
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
-        layout.enabled = not get_progress_state().active
         settings = context.scene.poly_gone
         obj = context.active_object
+        mesh_obj = obj if (obj is not None and obj.type == "MESH" and obj.data is not None) else None
         progress = get_progress_state().snapshot()
         layout.enabled = not progress.active
+
+        # UI Mode toggle right at top of Advanced
+        mode_box = layout.box()
+        mode_box.label(text="Show Expert Controls", icon="PREFERENCES")
+        mode_row = mode_box.row(align=True)
+        mode_row.prop(settings, "ui_mode", expand=True)
+
+        # Rearrange Topo settings
+        rearrange_box = layout.box()
+        rearrange_box.label(text="Rearrange Topo", icon="FILE_REFRESH")
+        rmode_row = rearrange_box.row(align=True)
+        rmode_row.prop(settings, "rearrange_mode", expand=True)
+        rearrange_box.prop(settings, "project_to_backup")
+        if settings.project_to_backup and not _has_owned_backup(mesh_obj):
+            rearrange_box.label(
+                text="No backup found; detail limited to current mesh.",
+                icon="INFO",
+            )
 
         pipe_box = layout.box()
         pipe_box.use_property_split = False
@@ -375,7 +576,7 @@ class POLYGONE_PT_advanced(Panel):
         sym_row.prop(settings, "symmetry_z", toggle=True)
 
         guide_row = sym_box.row(align=True)
-        guide_row.enabled = obj is not None and obj.type == "MESH" and obj.mode == "EDIT"
+        guide_row.enabled = mesh_obj is not None and mesh_obj.mode == "EDIT"
         guide_row.label(text="Guides:")
         guide_row.operator("poly_gone.mark_guide_crease", text="Mark", icon="EDGESEL")
         guide_row.operator("poly_gone.clear_guide_crease", text="Clear", icon="X")
@@ -384,6 +585,12 @@ class POLYGONE_PT_advanced(Panel):
         util_row.operator("poly_gone.repair_mesh", text="Heal Only", icon="TOOL_SETTINGS")
         util_row.operator("poly_gone.cull_occluded", text="Cull", icon="XRAY")
         util_row.operator("poly_gone.backup_snapshot", text="Snapshot", icon="DUPLICATE")
+
+        prefs = _get_addon_preferences(context)
+        if prefs is not None and hasattr(prefs, "quadwild_executable"):
+            ext_box = layout.box()
+            ext_box.label(text="External Solver (Optional)", icon="CONSOLE")
+            ext_box.prop(prefs, "quadwild_executable")
 
         io_box = layout.box()
         io_box.label(text="Preset JSON", icon="FILE_TEXT")
@@ -401,12 +608,14 @@ class POLYGONE_PT_overlay(Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Poly Gone"
+    bl_order = 40
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
-        layout.enabled = not get_progress_state().active
         settings = context.scene.poly_gone
+        progress = get_progress_state().snapshot()
+        layout.enabled = not progress.active
         overlay_active = OverlayManager.is_enabled()
 
         ov_row = layout.row(align=True)
@@ -459,11 +668,11 @@ class POLYGONE_PT_batch(Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Poly Gone"
+    bl_order = 50
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
-        layout.enabled = not get_progress_state().active
         settings = context.scene.poly_gone
         batch = context.scene.poly_gone_batch
         progress = get_progress_state().snapshot()

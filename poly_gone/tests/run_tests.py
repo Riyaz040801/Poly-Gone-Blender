@@ -357,6 +357,7 @@ class TestPolyGonePhase2(unittest.TestCase):
 
         obj = _create_bmesh_object("OptOpTarget", build_dense_with_hidden)
         settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "ADVANCED"
         settings.target_tris = 180
         settings.strict_budget = True
         settings.cull_internals = True
@@ -572,6 +573,7 @@ class TestPolyGonePhase2(unittest.TestCase):
 
         # Object-mode optimize on LinkedA must split user and leave LinkedB untouched at 320.
         bpy.context.view_layer.objects.active = obj_a
+        bpy.context.scene.poly_gone.ui_mode = "ADVANCED"
         bpy.context.scene.poly_gone.target_tris = 80
         bpy.context.scene.poly_gone.keep_backup = True
         self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
@@ -995,6 +997,7 @@ class TestPolyGonePhase3(unittest.TestCase):
         )
         bpy.context.view_layer.objects.active = op_obj
         settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "ADVANCED"
         settings.target_tris = 240
         settings.strict_budget = True
         settings.cull_internals = True
@@ -1172,6 +1175,7 @@ class TestPolyGonePhase4(unittest.TestCase):
         )
 
         settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "ADVANCED"
         for preset_id, profile in PRESETS.items():
             settings.preset = preset_id
             self.assertEqual(settings.engine_mode, profile.engine_mode)
@@ -1809,6 +1813,258 @@ class TestPolyGonePhase5(unittest.TestCase):
         self.assertNotEqual(rep_dup.backup_object_name, rep_a2.backup_object_name)
 
 
+class TestPolyGonePhase6(unittest.TestCase):
+    """Phase 6 clean quad topology, QuadLoom subprocess isolation, Rearrange Topo & Easy-Mode UI."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.pkg = importlib.import_module("poly_gone")
+        cls.pkg.register()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.pkg.unregister()
+
+    def setUp(self) -> None:
+        _clear_scene()
+
+    def tearDown(self) -> None:
+        from poly_gone.ui.overlay import OverlayManager
+        from poly_gone.ui.progress import cancel_active_progress
+
+        cancel_active_progress(bpy.context)
+        OverlayManager.disable()
+
+    def _build_beveled_holed_plate(self, name: str = "Epic6Plate") -> bpy.types.Object:
+        bpy.ops.mesh.primitive_cube_add(size=2.0)
+        plate = bpy.context.active_object
+        plate.name = name
+        plate.scale = (1.5, 1.0, 0.35)
+        bpy.ops.object.transform_apply(scale=True)
+        bev = plate.modifiers.new("Bev", "BEVEL")
+        bev.width = 0.06
+        bev.segments = 2
+        bpy.ops.object.modifier_apply(modifier=bev.name)
+
+        bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=0.4, depth=2.0)
+        cyl = bpy.context.active_object
+        bpy.ops.object.select_all(action="DESELECT")
+        plate.select_set(True)
+        bpy.context.view_layer.objects.active = plate
+        bmod = plate.modifiers.new("Bool", "BOOLEAN")
+        bmod.operation = "DIFFERENCE"
+        bmod.object = cyl
+        bpy.ops.object.modifier_apply(modifier=bmod.name)
+        bpy.data.objects.remove(cyl, do_unlink=True)
+
+        # Add 2 materials + UV map so attribute transfer is tested end-to-end.
+        # Blender 5.3 BOOLEAN may leave a leading empty (None) material slot on the mesh.
+        plate.data.materials.clear()
+        plate.data.materials.append(bpy.data.materials.new("PlateBody"))
+        plate.data.materials.append(bpy.data.materials.new("HoleRim"))
+        uv = plate.data.uv_layers.new(name="UVMap")
+        for poly in plate.data.polygons:
+            poly.material_index = 1 if abs(poly.center.z) < 0.30 and poly.center.length < 0.8 else 0
+            for li in poly.loop_indices:
+                v = plate.data.vertices[plate.data.loops[li].vertex_index].co
+                uv.data[li].uv = (v.x * 0.25 + 0.5, v.y * 0.25 + 0.5)
+
+        tmod = plate.modifiers.new("Tri", "TRIANGULATE")
+        bpy.ops.object.modifier_apply(modifier=tmod.name)
+        return plate
+
+    def test_quadloom_clean_quads_uvs_materials_and_dll_isolation(self) -> None:
+        from poly_gone.core.topology_metrics import measure_mesh_topology
+        from poly_gone.pipeline.feature_quad_backend import (
+            QuadLoomConfig,
+            is_quadloom_available,
+            run_quadloom_on_mesh,
+        )
+        from poly_gone.pipeline.runner import OptimizePipelineConfig, run_optimize_pipeline
+
+        self.assertTrue(is_quadloom_available())
+        self.assertNotIn("quadloom_native", sys.modules)
+
+        plate = self._build_beveled_holed_plate("Epic6QLPlate")
+        ref_mesh = plate.data.copy()
+        try:
+            rep = run_optimize_pipeline(
+                bpy.context,
+                plate,
+                OptimizePipelineConfig(
+                    target_tris=1400,
+                    engine_mode="HARD_SURFACE",
+                    topology_goal="CLEAN_QUADS",
+                    keep_backup=True,
+                ),
+            )
+            self.assertEqual(rep.topology_goal, "CLEAN_QUADS")
+            self.assertEqual(rep.backend_used, "QUADLOOM")
+            self.assertGreaterEqual(rep.quad_ratio, 0.90)
+            self.assertIsNotNone(rep.val4_ratio)
+            self.assertGreaterEqual(rep.val4_ratio, 0.85)
+            self.assertLessEqual(rep.pole_6p_ratio, 0.05)
+            self.assertLessEqual(rep.budget.deviation.max_error_pct, 1.5)
+            self.assertGreaterEqual(len(plate.data.uv_layers), 1)
+            self.assertEqual(len(plate.data.materials), 2)
+            self.assertEqual({p.material_index for p in plate.data.polygons}, {0, 1})
+            self.assertNotIn("quadloom_native", sys.modules)
+        finally:
+            bpy.data.meshes.remove(ref_mesh)
+
+        # Direct target_quads=0 rejection & non-manifold 3-tri T-junction face-cap guard
+        bm_tj = bmesh.new()
+        try:
+            v0 = bm_tj.verts.new((0.0, 0.0, 0.0))
+            v1 = bm_tj.verts.new((1.0, 0.0, 0.0))
+            v2 = bm_tj.verts.new((0.0, 1.0, 0.0))
+            v3 = bm_tj.verts.new((0.0, 0.0, 1.0))
+            v4 = bm_tj.verts.new((0.0, -1.0, 0.0))
+            bm_tj.faces.new((v0, v1, v2))
+            bm_tj.faces.new((v0, v1, v3))
+            bm_tj.faces.new((v0, v1, v4))
+            tj_src = bpy.data.meshes.new("TJ_Src")
+            tj_dst = bpy.data.meshes.new("TJ_Dst")
+            bm_tj.to_mesh(tj_src)
+        finally:
+            bm_tj.free()
+
+        try:
+            ok0, _, _ = run_quadloom_on_mesh(tj_src, tj_dst, QuadLoomConfig(target_quads=0))
+            self.assertFalse(ok0)
+            ok_tj, res_tj, _ = run_quadloom_on_mesh(tj_src, tj_dst, QuadLoomConfig(target_quads=40))
+            if res_tj is not None:
+                self.assertLessEqual(res_tj.face_count, 500)
+            self.assertNotIn("quadloom_native", sys.modules)
+        finally:
+            bpy.data.meshes.remove(tj_src)
+            bpy.data.meshes.remove(tj_dst)
+
+        # 6-quad cube reports val4_ratio is None (never 0.0)
+        cube_obj = _create_bmesh_object("Epic6Cube", lambda bm: bmesh.ops.create_cube(bm, size=2.0))
+        cube_metrics = measure_mesh_topology(cube_obj.data)
+        self.assertIsNone(cube_metrics.val4_ratio)
+        self.assertAlmostEqual(cube_metrics.quad_ratio, 1.0)
+
+    def test_keep_flat_zero_drift_and_rearrange_topo(self) -> None:
+        from poly_gone.core.rearrange import RearrangeConfig, rearrange_mesh_object
+        from poly_gone.core.remesh_organic import safe_project_bmesh_to_ref
+        from poly_gone.pipeline.runner import OptimizePipelineConfig, run_optimize_pipeline
+
+        # 1. KEEP_FLAT on holed beveled plate preserves exact geometry (0.00% drift, no fake hole-center error!)
+        plate = self._build_beveled_holed_plate("Epic6KeepFlat")
+        kf_rep = run_optimize_pipeline(
+            bpy.context,
+            plate,
+            OptimizePipelineConfig(
+                engine_mode="HARD_SURFACE",
+                topology_goal="KEEP_FLAT",
+                keep_backup=False,
+            ),
+        )
+        self.assertEqual(kf_rep.backend_used, "PLANAR_DISSOLVE")
+        self.assertLess(kf_rep.budget.deviation.max_error_pct, 0.05)
+
+        # 2. Rearrange Topo upgrades messy decimated organic sculpt -> Q>=90%, val4>=90%
+        org_obj = _create_bmesh_object(
+            "Epic6OrgRearrange",
+            lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=5, radius=1.5),
+        )
+        dmod = org_obj.modifiers.new("D", "DECIMATE")
+        dmod.ratio = 0.16
+        bpy.ops.object.modifier_apply(modifier=dmod.name)
+        r_rep = rearrange_mesh_object(
+            bpy.context,
+            org_obj,
+            RearrangeConfig(mode="CLEAN_QUADS", target_faces=400, project_to_backup=True),
+        )
+        self.assertTrue(r_rep.success)
+        self.assertGreaterEqual(r_rep.after_metrics.quad_ratio, 0.90)
+        self.assertIsNotNone(r_rep.after_metrics.val4_ratio)
+        self.assertGreaterEqual(r_rep.after_metrics.val4_ratio, 0.90)
+        self.assertTrue(any("No backup found" in w for w in r_rep.warnings))
+
+        # 3. Open-cut chunk + SMOOTH_REFLOW blocks voxelization and keeps open border
+        open_obj = _create_bmesh_object(
+            "Epic6OpenCut",
+            lambda bm: bmesh.ops.create_cone(bm, cap_ends=False, segments=24, radius1=1.0, radius2=1.0, depth=2.0),
+        )
+        open_obj["poly_gone_has_open_cut"] = True
+        oc_rep = rearrange_mesh_object(
+            bpy.context,
+            open_obj,
+            RearrangeConfig(mode="SMOOTH_REFLOW", target_faces=240),
+        )
+        self.assertTrue(oc_rep.success)
+        self.assertGreater(oc_rep.after_metrics.boundary_edges, 0)
+        self.assertNotEqual(oc_rep.backend_used, "VOXEL_SMOOTH_QUADRIFLOW")
+
+        # 4. Thin double-walled parallel slab never cross-snaps opposite normals
+        bm_ref = bmesh.new()
+        bm_tgt = bmesh.new()
+        try:
+            bmesh.ops.create_grid(bm_ref, x_segments=1, y_segments=1, size=1.0, matrix=Matrix.Translation((0, 0, 0.0)))
+            ret_b = bmesh.ops.create_grid(bm_ref, x_segments=1, y_segments=1, size=1.0, matrix=Matrix.Translation((0, 0, 0.02)))
+            bmesh.ops.reverse_faces(bm_ref, faces=list({f for v in ret_b["verts"] for f in v.link_faces}))
+            bmesh.ops.create_grid(bm_tgt, x_segments=1, y_segments=1, size=1.0, matrix=Matrix.Translation((0, 0, 0.015)))
+            snapped = safe_project_bmesh_to_ref(bm_tgt, bm_ref, per_island=False, min_normal_dot=0.25)
+            # Only +Z wall allowed — never snaps to closer -Z wall at z=0.02!
+            for v in bm_tgt.verts:
+                self.assertNotAlmostEqual(v.co.z, 0.02, places=4)
+            self.assertGreaterEqual(snapped, 0)
+        finally:
+            bm_ref.free()
+            bm_tgt.free()
+
+    def test_easy_mode_ui_precedence_and_license_files(self) -> None:
+        from poly_gone.pipeline.presets import apply_preset_to_settings, build_pipeline_config_from_settings
+        from poly_gone.ui.panels import (
+            POLYGONE_PT_advanced,
+            POLYGONE_PT_batch,
+            POLYGONE_PT_diagnostics,
+            POLYGONE_PT_main,
+            POLYGONE_PT_overlay,
+            POLYGONE_PT_separator,
+        )
+
+        # Easy Mode ignores hidden AI_CLEANUP / target_tris / strict_budget overrides
+        settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "SIMPLE"
+        settings.engine_mode = "HARD_SURFACE"
+        settings.topology_goal = "CLEAN_QUADS"
+        settings.quality_level = "MEDIUM"
+        settings.target_tris = 12
+        settings.strict_budget = True
+        cfg = build_pipeline_config_from_settings(settings, source_tris=4000)
+        self.assertEqual(cfg.topology_goal, "CLEAN_QUADS")
+        self.assertEqual(cfg.target_tris, 1000)
+        self.assertFalse(cfg.strict_budget)
+
+        # apply_preset_to_settings never raises TypeError on LEGACY topology_goal
+        settings.ui_mode = "ADVANCED"
+        apply_preset_to_settings(settings, "GAME_ASSET")
+        cfg_adv = build_pipeline_config_from_settings(settings, source_tris=4000)
+        self.assertEqual(cfg_adv.topology_goal, "LEGACY")
+
+        # Panel bl_order & parent-first hierarchy check
+        expected_orders = [
+            (POLYGONE_PT_main, 0),
+            (POLYGONE_PT_diagnostics, 10),
+            (POLYGONE_PT_separator, 20),
+            (POLYGONE_PT_advanced, 30),
+            (POLYGONE_PT_overlay, 40),
+            (POLYGONE_PT_batch, 50),
+        ]
+        for cls, order in expected_orders:
+            self.assertEqual(cls.bl_order, order)
+
+        # GPL-3.0 LICENSE & THIRD_PARTY_NOTICES.md present inside poly_gone/
+        pkg_dir = REPO_ROOT / "poly_gone"
+        self.assertTrue((pkg_dir / "LICENSE").is_file())
+        self.assertTrue((pkg_dir / "THIRD_PARTY_NOTICES.md").is_file())
+        self.assertNotIn("quadloom_native", sys.modules)
+
+
 def main() -> None:
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite(
@@ -1818,6 +2074,7 @@ def main() -> None:
             loader.loadTestsFromTestCase(TestPolyGonePhase3),
             loader.loadTestsFromTestCase(TestPolyGonePhase4),
             loader.loadTestsFromTestCase(TestPolyGonePhase5),
+            loader.loadTestsFromTestCase(TestPolyGonePhase6),
         ]
     )
     result = unittest.TextTestRunner(verbosity=2).run(suite)

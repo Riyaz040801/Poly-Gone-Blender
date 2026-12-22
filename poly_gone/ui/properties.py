@@ -15,7 +15,12 @@ from bpy.props import (
 )
 from bpy.types import PropertyGroup
 
-from ..pipeline.presets import PRESET_ENUM_ITEMS, apply_preset_to_settings
+from ..pipeline.presets import (
+    PRESET_ENUM_ITEMS,
+    PRESETS,
+    _PRESET_SETTINGS_FIELDS,
+    apply_preset_to_settings,
+)
 from .overlay import OverlayManager
 
 
@@ -67,6 +72,14 @@ class PolyGoneOptimizeResult(PropertyGroup):
     proxy_ref_tris: IntProperty(default=0, min=0)
     warnings_text: StringProperty(default="")
     summary_text: StringProperty(default="")
+    topology_goal: StringProperty(default="CLEAN_QUADS")
+    val4_ratio: FloatProperty(default=-1.0)
+    pole_6p: IntProperty(default=0)
+    pole_6p_ratio: FloatProperty(default=0.0)
+    sliver_ratio: FloatProperty(default=0.0)
+    folded_quad_count: IntProperty(default=0)
+    ngon_count: IntProperty(default=0)
+    face_count: IntProperty(default=0)
 
 
 class PolyGoneBatchResult(PropertyGroup):
@@ -86,11 +99,38 @@ class PolyGoneBatchResult(PropertyGroup):
     error_summary: StringProperty(default="")
     warnings_text: StringProperty(default="")
     summary_text: StringProperty(default="")
+    topology_goal: StringProperty(default="CLEAN_QUADS")
+    val4_ratio: FloatProperty(default=-1.0)
+    pole_6p: IntProperty(default=0)
+    pole_6p_ratio: FloatProperty(default=0.0)
+    sliver_ratio: FloatProperty(default=0.0)
+    folded_quad_count: IntProperty(default=0)
+    ngon_count: IntProperty(default=0)
+    face_count: IntProperty(default=0)
 
 
 def _on_preset_update(settings: "PolyGoneSettings", _context: bpy.types.Context) -> None:
     """Apply preset defaults to optimization settings when preset changes."""
-    apply_preset_to_settings(settings, settings.preset)
+    profile = PRESETS.get(settings.preset)
+    if profile is None:
+        return
+    goal_prop = settings.bl_rna.properties.get("topology_goal")
+    valid_goals = (
+        {item.identifier for item in goal_prop.enum_items}
+        if goal_prop is not None
+        else set()
+    )
+    if profile.topology_goal in valid_goals:
+        apply_preset_to_settings(settings, settings.preset)
+        return
+    # Guard against PresetProfile.topology_goal="LEGACY" not being in Easy Mode's 3-item enum.
+    for field_name in _PRESET_SETTINGS_FIELDS:
+        if not hasattr(settings, field_name):
+            continue
+        val = getattr(profile, field_name)
+        if field_name == "topology_goal" and val not in valid_goals:
+            continue
+        setattr(settings, field_name, val)
 
 
 def _sync_overlay_from_settings(settings: "PolyGoneSettings", context: bpy.types.Context) -> None:
@@ -134,11 +174,47 @@ class PolyGoneSettings(PropertyGroup):
 
     ui_mode: EnumProperty(
         name="UI Mode",
+        description="Switch between plain-English Easy Mode and full Expert controls",
         items=[
-            ("SIMPLE", "Simple", "1-click presets and essential target controls"),
-            ("ADVANCED", "Advanced", "Full feature thresholds, culling, and symmetry controls"),
+            ("SIMPLE", "Easy Mode", "4 plain-English controls for clean topology and fast results"),
+            ("ADVANCED", "Expert Mode", "Full feature thresholds, culling, presets, and symmetry controls"),
         ],
         default="SIMPLE",
+    )
+    topology_goal: EnumProperty(
+        name="Goal",
+        description="Choose the output topology style for optimization",
+        items=[
+            ("CLEAN_QUADS", "Clean Quads", "Reworkable quad edge flow preserving creases and borders"),
+            ("KEEP_FLAT", "Keep Flat", "Merge flat panels cleanly with zero drift on planar faces"),
+            ("ULTRA_LOW", "Ultra Low", "Aggressive triangle reduction for games and distant LODs"),
+        ],
+        default="CLEAN_QUADS",
+    )
+    quality_level: EnumProperty(
+        name="Detail",
+        description="Target mesh detail density in Easy Mode",
+        items=[
+            ("LOW", "Low", "10% density"),
+            ("MEDIUM", "Medium", "25% density"),
+            ("HIGH", "High", "50% density"),
+        ],
+        default="MEDIUM",
+    )
+    rearrange_mode: EnumProperty(
+        name="Rearrange Mode",
+        description="Strategy used when running Rearrange Topo on the active mesh",
+        items=[
+            ("CLEAN_QUADS", "Clean Quads", "Rebuild clean quad flow aligned to sharp creases and borders"),
+            ("REBUILD_FLAT", "Rebuild Flat", "Dissolve redundant diagonals on flat panels with zero drift"),
+            ("SMOOTH_REFLOW", "Smooth Re-Flow", "Voxel remesh, smooth, and quad-reflow closed meshes"),
+        ],
+        default="CLEAN_QUADS",
+    )
+    project_to_backup: BoolProperty(
+        name="Project to Original Backup",
+        description="Project rearranged vertices back onto the saved backup snapshot for higher detail",
+        default=True,
     )
     preset: EnumProperty(
         name="Preset",

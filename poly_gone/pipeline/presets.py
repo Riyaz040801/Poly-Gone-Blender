@@ -8,7 +8,13 @@ import math
 from pathlib import Path
 from typing import Any
 
-from .runner import OptimizePipelineConfig, _VALID_ENGINE_MODES
+from .runner import (
+    OptimizePipelineConfig,
+    _VALID_ENGINE_MODES,
+    _VALID_QUALITY_LEVELS,
+    _VALID_TOPOLOGY_GOALS,
+    resolve_quality_target_tris,
+)
 
 _MIN_TARGET_TRIS = 12
 _MAX_TARGET_TRIS = 10_000_000
@@ -54,6 +60,8 @@ _PRESET_SETTINGS_FIELDS: tuple[str, ...] = (
     "separation_mode",
     "max_chunk_tris",
     "batch_budget_mode",
+    "topology_goal",
+    "quality_level",
 )
 
 _BOOL_SETTINGS_FIELDS: tuple[str, ...] = (
@@ -114,6 +122,8 @@ _EXPORT_SETTINGS_FIELDS: tuple[str, ...] = (
     "keep_backup",
     "join_quads",
     "lock_circular_holes",
+    "topology_goal",
+    "quality_level",
 )
 
 
@@ -144,6 +154,8 @@ class PresetProfile:
     separation_mode: str = "AUTO"
     max_chunk_tris: int = 250_000
     batch_budget_mode: str = "TOTAL_BUDGET"
+    topology_goal: str = "LEGACY"
+    quality_level: str = "MEDIUM"
 
 
 PresetDefinition = PresetProfile
@@ -289,12 +301,80 @@ def apply_preset_to_settings(settings: Any, preset_id: str) -> None:
         raise ValueError(f"Unknown preset {preset_id!r}; expected one of {sorted(PRESETS)}")
 
     for field_name in _PRESET_SETTINGS_FIELDS:
-        if hasattr(settings, field_name):
-            setattr(settings, field_name, getattr(profile, field_name))
+        if not hasattr(settings, field_name):
+            continue
+        val = getattr(profile, field_name)
+        if field_name == "topology_goal" and val == "LEGACY":
+            # Blender's EnumProperty only exposes CLEAN_QUADS/KEEP_FLAT/ULTRA_LOW in the UI.
+            continue
+        setattr(settings, field_name, val)
 
     # Assign `preset` only when out of sync to avoid re-entering Blender's update callback.
     if hasattr(settings, "preset") and getattr(settings, "preset", None) != preset_id:
         settings.preset = preset_id
+
+
+def build_simple_pipeline_config(
+    settings: Any,
+    source_tris: int,
+    quadwild_executable: str = "",
+) -> OptimizePipelineConfig:
+    """Build an ``OptimizePipelineConfig`` for Easy Mode (``ui_mode == 'SIMPLE'``).
+
+    Explicit precedence rule: ignores hidden advanced fields such as
+    ``preset='AI_CLEANUP'``, ``strict_budget``, ``target_tris``, ``target_ratio``,
+    ``budget_input_mode``, and ``aggressiveness`` so Easy Mode always reflects
+    only ``engine_mode`` + ``topology_goal`` + ``quality_level``.
+    """
+    raw_mode = str(getattr(settings, "engine_mode", "HYBRID_AUTO") or "HYBRID_AUTO").upper()
+    engine_mode = "HYBRID_AUTO" if raw_mode == "AUTO" else raw_mode
+    if engine_mode not in _VALID_ENGINE_MODES:
+        raise ValueError(
+            f"Unsupported engine_mode {raw_mode!r}; expected one of {sorted(_VALID_ENGINE_MODES)}"
+        )
+
+    raw_goal = str(getattr(settings, "topology_goal", "CLEAN_QUADS") or "CLEAN_QUADS").upper()
+    topology_goal = raw_goal if raw_goal in _VALID_TOPOLOGY_GOALS else "CLEAN_QUADS"
+
+    raw_quality = str(getattr(settings, "quality_level", "MEDIUM") or "MEDIUM").upper()
+    quality_level = raw_quality if raw_quality in _VALID_QUALITY_LEVELS else "MEDIUM"
+
+    resolved_target = resolve_quality_target_tris(max(0, int(source_tris)), quality_level)
+    coarse_threshold = (
+        120_000
+        if (topology_goal == "CLEAN_QUADS" and engine_mode == "HARD_SURFACE")
+        else 200_000
+    )
+
+    return OptimizePipelineConfig(
+        target_tris=resolved_target,
+        strict_budget=False,
+        crease_angle_rad=math.radians(35.0),
+        coplanar_angle_rad=math.radians(1.5),
+        heal_non_manifold=True,
+        force_watertight=False,
+        cull_internals=False,
+        dissolve_coplanar=True,
+        lock_features=True,
+        aggressiveness=3.0,
+        keep_backup=bool(getattr(settings, "keep_backup", True)),
+        engine_mode=engine_mode,
+        symmetry_x=False,
+        symmetry_y=False,
+        symmetry_z=False,
+        quadwild_executable=str(quadwild_executable or ""),
+        join_quads=True,
+        lock_circular_holes=True,
+        max_deviation_pct=2.5,
+        cull_interior_faces=False,
+        coarse_to_fine_enabled=True,
+        coarse_threshold_tris=coarse_threshold,
+        coarse_stage1_target=400_000,
+        coarse_stage2_target=120_000 if coarse_threshold == 120_000 else 160_000,
+        overlay_proxy_max_tris=250_000,
+        topology_goal=topology_goal,
+        quality_level=quality_level,
+    )
 
 
 def build_pipeline_config_from_settings(
@@ -303,6 +383,14 @@ def build_pipeline_config_from_settings(
     source_tris: int | None = None,
 ) -> OptimizePipelineConfig:
     """Build an ``OptimizePipelineConfig`` from scene ``PolyGoneSettings``."""
+    ui_mode = str(getattr(settings, "ui_mode", "ADVANCED") or "ADVANCED").upper()
+    if ui_mode == "SIMPLE":
+        return build_simple_pipeline_config(
+            settings,
+            source_tris=int(source_tris) if source_tris is not None else 0,
+            quadwild_executable=quadwild_executable,
+        )
+
     preset_id = getattr(settings, "preset", "")
     profile = PRESETS.get(preset_id) if isinstance(preset_id, str) else None
 
@@ -312,6 +400,8 @@ def build_pipeline_config_from_settings(
         profile.engine_mode if profile is not None else "HYBRID_AUTO",
     )
     engine_mode = str(raw_mode).upper()
+    if engine_mode == "AUTO":
+        engine_mode = "HYBRID_AUTO"
     if engine_mode not in _VALID_ENGINE_MODES:
         raise ValueError(
             f"Unsupported engine_mode {raw_mode!r}; expected one of {sorted(_VALID_ENGINE_MODES)}"
@@ -324,6 +414,16 @@ def build_pipeline_config_from_settings(
     default_max_dev = profile.max_deviation_pct if profile is not None else 1.5
     default_cull_faces = profile.cull_interior_faces if profile is not None else False
     default_coarse = profile.coarse_to_fine_enabled if profile is not None else True
+    default_goal = profile.topology_goal if profile is not None else "LEGACY"
+    default_quality = profile.quality_level if profile is not None else "MEDIUM"
+
+    raw_goal = str(getattr(settings, "topology_goal", default_goal) or default_goal).upper()
+    if profile is not None and profile.topology_goal == "LEGACY" and str(getattr(settings, "ui_mode", "ADVANCED")).upper() == "ADVANCED":
+        topology_goal = "LEGACY"
+    else:
+        topology_goal = raw_goal if raw_goal in _VALID_TOPOLOGY_GOALS else "LEGACY"
+    raw_quality = str(getattr(settings, "quality_level", default_quality) or default_quality).upper()
+    quality_level = raw_quality if raw_quality in _VALID_QUALITY_LEVELS else "MEDIUM"
 
     budget_mode = str(getattr(settings, "budget_input_mode", "TRIS")).upper()
     if source_tris is not None and source_tris > 0 and budget_mode == "RATIO":
@@ -363,6 +463,8 @@ def build_pipeline_config_from_settings(
         ),
         cull_interior_faces=bool(getattr(settings, "cull_interior_faces", default_cull_faces)),
         coarse_to_fine_enabled=bool(getattr(settings, "coarse_to_fine_enabled", default_coarse)),
+        topology_goal=topology_goal,
+        quality_level=quality_level,
     )
 
 
@@ -411,6 +513,8 @@ def preset_to_pipeline_config(
         max_deviation_pct=profile.max_deviation_pct,
         cull_interior_faces=profile.cull_interior_faces,
         coarse_to_fine_enabled=profile.coarse_to_fine_enabled,
+        topology_goal=profile.topology_goal,
+        quality_level=profile.quality_level,
     )
 
 
@@ -497,6 +601,8 @@ def import_settings_json(settings: Any, filepath: str | Path) -> None:
     _validate_enum_field(data, "separation_surface_type", _VALID_SEPARATION_SURFACES, validated)
     _validate_enum_field(data, "separation_mode", _VALID_SEPARATION_MODES, validated)
     _validate_enum_field(data, "batch_budget_mode", _VALID_BATCH_BUDGET_MODES, validated)
+    _validate_enum_field(data, "topology_goal", _VALID_TOPOLOGY_GOALS, validated)
+    _validate_enum_field(data, "quality_level", _VALID_QUALITY_LEVELS, validated)
 
     if "target_tris" in data:
         num_tris = _require_finite_number(data["target_tris"], "target_tris")
@@ -555,6 +661,12 @@ def import_settings_json(settings: Any, filepath: str | Path) -> None:
     # Always apply preset defaults first (even if preset already matches) so sparse imports reset cleanly.
     if "preset" in validated:
         apply_preset_to_settings(settings, validated["preset"])
+    elif "topology_goal" not in validated and hasattr(settings, "topology_goal"):
+        # Mock/non-RNA settings accepting LEGACY default to LEGACY; Blender UI EnumProperty skips it cleanly.
+        try:
+            settings.topology_goal = "LEGACY"
+        except TypeError:
+            pass
 
     for field_name, val in validated.items():
         if field_name == "preset":

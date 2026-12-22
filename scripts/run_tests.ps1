@@ -64,33 +64,73 @@ if ($BuildExtension) {
         }
         $ZipPath = $LatestZip.FullName
 
-        $VerifyExpr = "import bpy, manifold3d, fast_simplification, bl_ext.user_default.poly_gone as pg; assert bpy.context.active_object is not None and bpy.context.active_object.type == 'MESH'; res = bpy.ops.poly_gone.optimize_budget(); assert res == {'FINISHED'}, res; assert bpy.context.scene.poly_gone_opt.has_result; print('Verified:', pg.__name__, manifold3d.__file__, fast_simplification.__file__, res)"
+        $VerifyScriptPath = Join-Path $env:TEMP ("poly_gone_verify_" + [guid]::NewGuid().ToString("N") + ".py")
+        $VerifyScript = @'
+import importlib.util, pathlib, subprocess, sys
+import bpy, manifold3d, fast_simplification
+import bl_ext.user_default.poly_gone as pg
 
-        foreach ($exe in $ValidBlenders) {
-            Write-Host "=== Verifying extension install on $exe ===" -ForegroundColor Cyan
-            $ProfileDir = Join-Path $env:TEMP ("poly_gone_verify_" + [guid]::NewGuid().ToString("N"))
-            New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
-            $PrevUserResources = $env:BLENDER_USER_RESOURCES
-            $env:BLENDER_USER_RESOURCES = $ProfileDir
-            try {
-                & $exe --factory-startup --command extension install-file -r user_default -e $ZipPath
-                if ($LASTEXITCODE -ne 0) {
-                    throw "Extension install failed on $exe with exit code $LASTEXITCODE"
-                }
+assert bpy.context.active_object is not None and bpy.context.active_object.type == 'MESH'
+res = bpy.ops.poly_gone.optimize_budget()
+assert res == {'FINISHED'}, res
+assert bpy.context.scene.poly_gone_opt.has_result
 
-                & $exe -b --python-exit-code 1 --python-expr $VerifyExpr
-                if ($LASTEXITCODE -ne 0) {
-                    throw "Extension verification failed on $exe with exit code $LASTEXITCODE"
+# Verify quadloom_native ONLY inside an isolated subprocess (never imported in parent Blender process!)
+assert 'quadloom_native' not in sys.modules, 'quadloom_native must not be imported in parent Blender process'
+spec = importlib.util.find_spec('quadloom_native')
+assert spec is not None and spec.origin, 'quadloom_native spec not found in installed extension environment'
+pkg_root = str(pathlib.Path(spec.origin).resolve().parents[1])
+py_exe = pathlib.Path(sys.prefix) / 'bin' / 'python.exe'
+if not py_exe.is_file():
+    py_exe = pathlib.Path(sys.prefix) / 'bin' / 'python3'
+assert py_exe.is_file(), f'Bundled standalone python not found under {sys.prefix}'
+
+probe = (
+    f"import sys; sys.path.insert(0, {pkg_root!r}); "
+    "import quadloom_native as qn; "
+    "info = qn.build_info(); "
+    "assert info['api'] == 13, info; "
+    "assert info['version'] == '0.5.0', info; "
+    "print('Subprocess quadloom_native OK:', info)"
+)
+proc = subprocess.run([str(py_exe), '-I', '-c', probe], capture_output=True, text=True, check=False)
+assert proc.returncode == 0, f'Subprocess quadloom_native failed ({proc.returncode}): {proc.stdout}\n{proc.stderr}'
+assert 'quadloom_native' not in sys.modules, 'quadloom_native leaked into parent sys.modules'
+print('Verified:', pg.__name__, manifold3d.__file__, fast_simplification.__file__, proc.stdout.strip(), res)
+'@
+        Set-Content -Path $VerifyScriptPath -Value $VerifyScript -Encoding UTF8
+
+        try {
+            foreach ($exe in $ValidBlenders) {
+                Write-Host "=== Verifying extension install on $exe ===" -ForegroundColor Cyan
+                $ProfileDir = Join-Path $env:TEMP ("poly_gone_verify_" + [guid]::NewGuid().ToString("N"))
+                New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
+                $PrevUserResources = $env:BLENDER_USER_RESOURCES
+                $env:BLENDER_USER_RESOURCES = $ProfileDir
+                try {
+                    & $exe --factory-startup --command extension install-file -r user_default -e $ZipPath
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Extension install failed on $exe with exit code $LASTEXITCODE"
+                    }
+
+                    & $exe -b --python-exit-code 1 --python $VerifyScriptPath
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Extension verification failed on $exe with exit code $LASTEXITCODE"
+                    }
+                } finally {
+                    if ($null -eq $PrevUserResources) {
+                        Remove-Item Env:BLENDER_USER_RESOURCES -ErrorAction SilentlyContinue
+                    } else {
+                        $env:BLENDER_USER_RESOURCES = $PrevUserResources
+                    }
+                    if (Test-Path $ProfileDir) {
+                        Remove-Item -Path $ProfileDir -Recurse -Force -ErrorAction SilentlyContinue
+                    }
                 }
-            } finally {
-                if ($null -eq $PrevUserResources) {
-                    Remove-Item Env:BLENDER_USER_RESOURCES -ErrorAction SilentlyContinue
-                } else {
-                    $env:BLENDER_USER_RESOURCES = $PrevUserResources
-                }
-                if (Test-Path $ProfileDir) {
-                    Remove-Item -Path $ProfileDir -Recurse -Force -ErrorAction SilentlyContinue
-                }
+            }
+        } finally {
+            if (Test-Path $VerifyScriptPath) {
+                Remove-Item -Path $VerifyScriptPath -Force -ErrorAction SilentlyContinue
             }
         }
     }
