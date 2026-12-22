@@ -2479,6 +2479,91 @@ class TestPolyGonePhase7(unittest.TestCase):
                 self.fail("Background job did not finish in time")
             time.sleep(0.02)
 
+    def _dense_ball(self, tris: int = 180_000) -> bpy.types.Object:
+        rings = int((tris / 4) ** 0.5)
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=2 * rings, ring_count=rings)
+        return bpy.context.object
+
+    def test_quadloom_never_gets_more_than_it_accepts(self) -> None:
+        runner = importlib.import_module("poly_gone.pipeline.runner")
+        obj = self._dense_ball()
+        bm = bmesh.new()
+        bm.from_mesh(obj.data)
+        self.assertGreater(sum(len(f.verts) - 2 for f in bm.faces), 120_000)
+        job, _src, input_tris, _bnd, warnings = runner._start_quadloom_job_for_bmesh(
+            bm, [], runner.OptimizePipelineConfig(), 1000
+        )
+        bm.free()
+        self.assertIsNotNone(job, warnings)
+        job.cancel()
+        job.cleanup()
+        self.assertLessEqual(input_tris, 120_000)
+        self.assertGreater(input_tris, 100_000)
+
+    def test_repair_and_cull_work_in_the_background(self) -> None:
+        background = importlib.import_module("poly_gone.pipeline.background")
+        repair = importlib.import_module("poly_gone.core.repair")
+        occlusion = importlib.import_module("poly_gone.core.occlusion")
+        runner = importlib.import_module("poly_gone.pipeline.runner")
+        for cfg in (repair.RepairConfig(), occlusion.OcclusionConfig()):
+            with self.subTest(type(cfg).__name__):
+                _clear_scene()
+                bpy.ops.mesh.primitive_uv_sphere_add(radius=0.2)
+                inner = bpy.context.object
+                obj = self._make_rigged_ball()
+                bpy.data.objects.remove(inner, do_unlink=True)
+                obj.data.vertices.add(3)  # Loose points for Repair to remove.
+                before = len(obj.data.vertices)
+                session = background.BackgroundSession(bpy.context, obj, cfg, keep_backup=True)
+                self.assertEqual(self._run_background(session), "finished", session.error)
+                self.assertFalse(session.uses_fallback)
+                if isinstance(cfg, repair.RepairConfig):
+                    self.assertEqual(len(obj.data.vertices), before - 3)
+                    self.assertIsNotNone(runner._get_owned_backup(obj))
+                self.assertTrue(all(v.groups for v in obj.data.vertices[: before - 3]))
+                self.assertIn("Puff", obj.data.shape_keys.key_blocks)
+
+    def test_background_job_has_a_time_limit(self) -> None:
+        background = importlib.import_module("poly_gone.pipeline.background")
+        repair = importlib.import_module("poly_gone.core.repair")
+        bpy.ops.mesh.primitive_uv_sphere_add()
+        obj = bpy.context.object
+        before = len(obj.data.vertices)
+        session = background.BackgroundSession(bpy.context, obj, repair.RepairConfig())
+        self.assertEqual(session.step(), "running")
+        proc = session._proc
+        session._time_limit = -1.0
+        self.assertEqual(session.step(), "error")
+        self.assertIn("too long", session.error)
+        self.assertIsNotNone(proc.poll())
+        self.assertEqual(len(obj.data.vertices), before)
+
+    def test_split_in_steps_changes_nothing_until_done(self) -> None:
+        background = importlib.import_module("poly_gone.pipeline.background")
+        separate = importlib.import_module("poly_gone.core.separate")
+        obj = self._make_bracket()
+        bpy.ops.mesh.primitive_uv_sphere_add(location=(5.0, 0.0, 0.0))
+        with bpy.context.temp_override(selected_editable_objects=[obj, bpy.context.object], active_object=obj):
+            bpy.ops.object.join()
+        cfg = separate.SeparateConfig(separation_mode="BY_LOOSE_PARTS", group_small_parts_threshold_tris=0)
+
+        def scene_state() -> tuple[int, int, int, bool]:
+            data = bpy.data
+            return (len(data.objects), len(data.meshes), len(data.collections), obj.hide_viewport)
+
+        before = scene_state()
+        steps = separate.iter_separate_mesh_object(bpy.context, obj, cfg)
+        while not [m for m in bpy.data.meshes if m.name.startswith("_PolyGone_Part")]:
+            next(steps)  # Stop once the first part has been built.
+        steps.close()
+        self.assertEqual(scene_state(), before)
+
+        session = background.StepwiseSession(separate.iter_separate_mesh_object(bpy.context, obj, cfg), 1000)
+        self.assertEqual(self._run_background(session), "finished", session.error)
+        self.assertEqual(len(session.report.created_objects), 2)
+        self.assertEqual(session.report.total_part_tris, session.report.initial_tris)
+        self.assertTrue(obj.hide_viewport)
+
     def test_background_job_keeps_rig_materials_and_backup(self) -> None:
         background = importlib.import_module("poly_gone.pipeline.background")
         presets = importlib.import_module("poly_gone.pipeline.presets")

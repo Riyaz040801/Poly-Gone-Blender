@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from dataclasses import replace
 import hashlib
 import json
@@ -20,7 +21,9 @@ import bpy
 import numpy as np
 
 from ..core.carry_over import is_rigged, replace_mesh_data
-from ..core.rearrange import RearrangeConfig
+from ..core.occlusion import OcclusionConfig, cull_occluded_object
+from ..core.rearrange import RearrangeConfig, rearrange_mesh_object
+from ..core.repair import RepairConfig, repair_mesh_object
 from ..ui.progress import register_active_job, unregister_active_job
 from .runner import (
     ENGINE_OVERRIDE_PROP_KEY,
@@ -38,6 +41,9 @@ _WORKER = Path(__file__).with_name("_background_worker.py")
 _START_TIMEOUT_SEC = 90.0
 # Below this size the simple goals finish faster than a second Blender can start.
 _QUICK_TRIS = 20_000
+# A stuck solver must not run for ever: a fixed allowance plus time for the model's size.
+_TIME_LIMIT_SEC = 600.0
+_TIME_LIMIT_SEC_PER_TRI = 0.001
 _STANDARD_STAGE_ENDS = (0.25, 0.50, 0.85, 1.0)
 
 
@@ -62,12 +68,14 @@ class BackgroundSession:
         self,
         context: bpy.types.Context,
         obj: bpy.types.Object,
-        config: OptimizePipelineConfig | RearrangeConfig,
+        config: OptimizePipelineConfig | RearrangeConfig | RepairConfig | OcclusionConfig,
+        keep_backup: bool | None = None,
     ) -> None:
         if obj.mode == "EDIT":
             obj.update_from_editmode()
         self.context = context
         self.config = config
+        self._keep_backup = bool(getattr(config, "keep_backup", False) if keep_backup is None else keep_backup)
         self.report: Any = None
         self.error: str | None = None
         self.stage_label = "Getting ready"
@@ -76,6 +84,7 @@ class BackgroundSession:
         self.uses_fallback = False
         self._obj_name = obj.name
         self._tris = sum(max(1, n - 2) for n in self._loop_totals(obj.data))
+        self._time_limit = _TIME_LIMIT_SEC + self._tris * _TIME_LIMIT_SEC_PER_TRI
         self._fingerprint = _mesh_fingerprint(obj.data)
         self._folder: Path | None = None
         self._proc: subprocess.Popen[bytes] | None = None
@@ -96,8 +105,9 @@ class BackgroundSession:
         return totals.tolist()
 
     @property
-    def _is_rearrange(self) -> bool:
-        return isinstance(self.config, RearrangeConfig)
+    def _kind(self) -> str:
+        kinds = {RearrangeConfig: "REARRANGE", RepairConfig: "REPAIR", OcclusionConfig: "CULL"}
+        return kinds.get(type(self.config), "OPTIMIZE")
 
     @property
     def fraction(self) -> float:
@@ -121,7 +131,7 @@ class BackgroundSession:
         temps: list[bpy.types.Object] = []
         try:
             names = [self._make_stand_in(obj, temps)]
-            backup = _get_owned_backup(obj) if self._is_rearrange else None
+            backup = _get_owned_backup(obj) if self._kind == "REARRANGE" else None
             if backup is not None:
                 names.append(self._make_stand_in(backup, temps))
             bpy.data.libraries.write(str(self._folder / "job.blend"), set(temps))
@@ -132,11 +142,11 @@ class BackgroundSession:
                 bpy.data.meshes.remove(mesh)
 
         config = self.config
-        if not self._is_rearrange:
+        if self._kind == "OPTIMIZE":
             config = replace(config, keep_backup=False)  # The backup belongs in the user's file.
         (self._folder / "config.pkl").write_bytes(pickle.dumps(config))
         job = {
-            "kind": "REARRANGE" if self._is_rearrange else "OPTIMIZE",
+            "kind": self._kind,
             "package": _PACKAGE,
             "package_dir": str(_PACKAGE_DIR),
             "sys_path": [p for p in sys.path if p],
@@ -215,6 +225,8 @@ class BackgroundSession:
                 if not self._heard:
                     return self._use_this_blender(obj, "the helper did not start")
                 return self._fail("The helper stopped unexpectedly. Your model was not changed.")
+            if time.monotonic() - self._started_at > self._time_limit:
+                return self._fail("This took too long, so it was stopped. Your model was not changed.")
             if not self._heard and time.monotonic() - self._started_at > _START_TIMEOUT_SEC:
                 return self._use_this_blender(obj, "the helper took too long to start")
             return "running"
@@ -234,7 +246,7 @@ class BackgroundSession:
         self.step_index, self.stage_total, self.stage_label = state["index"], state["total"], state["label"]
         self._stage_start = time.monotonic()
         self._stage_from = max(self._shown, state["fraction"])
-        if self._is_rearrange:
+        if self._kind != "OPTIMIZE":
             end = state["fraction"] + 0.3
         elif self.stage_total == len(_STANDARD_STAGE_ENDS):
             end = _STANDARD_STAGE_ENDS[min(self.step_index, len(_STANDARD_STAGE_ENDS) - 1)]
@@ -256,7 +268,7 @@ class BackgroundSession:
                 dst.meshes = [result["mesh"]]
             mesh = dst.meshes[0]
             try:
-                if getattr(self.config, "keep_backup", False) and _get_owned_backup(obj) is None:
+                if self._keep_backup and _get_owned_backup(obj) is None:
                     backup_original_object(self.context, obj)
                 replace_mesh_data(obj, mesh)
             finally:
@@ -273,10 +285,15 @@ class BackgroundSession:
         self.cancel()
         self.cleanup()
         self.uses_fallback = True
-        if self._is_rearrange:
-            from ..core.rearrange import rearrange_mesh_object
-
-            self.report = rearrange_mesh_object(self.context, obj, self.config)
+        if self._kind != "OPTIMIZE":
+            if self._keep_backup and _get_owned_backup(obj) is None:
+                backup_original_object(self.context, obj)
+            if self._kind == "REARRANGE":
+                self.report = rearrange_mesh_object(self.context, obj, self.config)
+            elif self._kind == "REPAIR":
+                self.report = repair_mesh_object(obj, self.config)
+            else:
+                self.report = cull_occluded_object(obj, self.config)
             return "finished"
         self._local = create_optimize_session(self.context, obj, self.config)
         return "running"
@@ -345,6 +362,46 @@ class BackgroundSession:
         unregister_active_job(self)
 
 
+class StepwiseSession:
+    """Run a generator a little at a time inside this Blender, keeping the window alive.
+
+    The user cannot click in the scene meanwhile, because the generator holds on to parts of it.
+    """
+
+    blocks_input = True
+    stage_label = "Working"
+
+    def __init__(self, steps: Generator[None, None, Any], tris: int) -> None:
+        self.report: Any = None
+        self.error: str | None = None
+        self._steps = steps
+        self._started_at = time.monotonic()
+        self._pace = max(1.0, tris / 150_000.0)
+
+    @property
+    def fraction(self) -> float:
+        """Estimated progress, based on model size."""
+        return 1.0 - math.exp(-(time.monotonic() - self._started_at) / self._pace)
+
+    def step(self) -> str:
+        """Work for a moment, then return ``running``, ``finished``, or ``error``."""
+        until = time.monotonic() + 0.1
+        try:
+            while time.monotonic() < until:
+                next(self._steps)
+        except StopIteration as done:
+            self.report = done.value
+            return "finished"
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+            return "error"
+        return "running"
+
+    def abort(self) -> None:
+        """Stop, leaving the scene as it was."""
+        self._steps.close()
+
+
 def create_responsive_session(
     context: bpy.types.Context,
     obj: bpy.types.Object,
@@ -357,4 +414,4 @@ def create_responsive_session(
     return BackgroundSession(context, obj, config)
 
 
-__all__ = ["BackgroundSession", "create_responsive_session"]
+__all__ = ["BackgroundSession", "StepwiseSession", "create_responsive_session"]

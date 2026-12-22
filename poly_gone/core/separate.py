@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 import json
 import math
-from typing import Iterable
+from typing import Any, Iterable, TypeVar
 
 import bpy
 from mathutils import Matrix, Vector
@@ -14,6 +17,8 @@ import numpy as np
 
 from ._mesh_utils import ensure_single_user_mesh, temporary_object_mode
 from .classify import ClassifyConfig
+
+_T = TypeVar("_T")
 
 SPLIT_PARTS_SUFFIX = "_PolyGone_Parts"
 SPLIT_SOURCE_PROP_KEY = "poly_gone_split_source"
@@ -212,8 +217,12 @@ def _read_mesh_arrays(
     mesh: bpy.types.Mesh,
     scale_vec: tuple[float, float, float] = (1.0, 1.0, 1.0),
     flip_winding: bool = False,
-) -> _MeshArrays:
-    """Read mesh geometry, normals, materials, UVs, and edge flags into NumPy arrays."""
+) -> Callable[[], _MeshArrays]:
+    """Read mesh geometry, normals, materials, UVs, and edge flags into NumPy arrays.
+
+    Returns a function that computes the derived values. It does not touch Blender data, so it
+    may run on another thread.
+    """
     mesh.calc_loop_triangles()
     n_v = len(mesh.vertices)
     n_p = len(mesh.polygons)
@@ -280,58 +289,63 @@ def _read_mesh_arrays(
             uv_arr = uv_arr[rev_loop_idx]
         uv_layers.append((uv_layer.name, bool(uv_layer.active), bool(uv_layer.active_render), uv_arr))
 
-    # Compute scaled polygon normals, areas, and centroids directly in NumPy.
-    p_cross = np.zeros((n_p, 3), dtype=np.float64)
-    if n_t > 0 and n_p > 0:
-        v0 = v_co[tris[:, 0]].astype(np.float64, copy=False)
-        v1 = v_co[tris[:, 1]].astype(np.float64, copy=False)
-        v2 = v_co[tris[:, 2]].astype(np.float64, copy=False)
-        cross = np.cross(v1 - v0, v2 - v0)
-        np.add.at(p_cross, tri_poly_idx, cross)
+    materials = list(mesh.materials)
 
-    p_norm_len = np.linalg.norm(p_cross, axis=1)
-    p_areas = 0.5 * p_norm_len
-    p_normals = p_cross / np.maximum(p_norm_len[:, None], 1e-30)
+    def finish() -> _MeshArrays:
+        # Compute scaled polygon normals, areas, and centroids directly in NumPy.
+        p_cross = np.zeros((n_p, 3), dtype=np.float64)
+        if n_t > 0 and n_p > 0:
+            v0 = v_co[tris[:, 0]].astype(np.float64, copy=False)
+            v1 = v_co[tris[:, 1]].astype(np.float64, copy=False)
+            v2 = v_co[tris[:, 2]].astype(np.float64, copy=False)
+            cross = np.cross(v1 - v0, v2 - v0)
+            np.add.at(p_cross, tri_poly_idx, cross)
 
-    p_centroids = np.zeros((n_p, 3), dtype=np.float32)
-    if n_l > 0 and n_p > 0:
-        loop_polys = np.repeat(np.arange(n_p, dtype=np.int32), p_total)
-        np.add.at(p_centroids, loop_polys, v_co[l_vert])
-        p_centroids /= np.maximum(p_total[:, None].astype(np.float32), 1.0)
+        p_norm_len = np.linalg.norm(p_cross, axis=1)
+        p_areas = 0.5 * p_norm_len
+        p_normals = p_cross / np.maximum(p_norm_len[:, None], 1e-30)
 
-    p_tris = np.maximum(1, p_total - 2).astype(np.int32)
+        p_centroids = np.zeros((n_p, 3), dtype=np.float32)
+        if n_l > 0 and n_p > 0:
+            loop_polys = np.repeat(np.arange(n_p, dtype=np.int32), p_total)
+            np.add.at(p_centroids, loop_polys, v_co[l_vert])
+            p_centroids /= np.maximum(p_total[:, None].astype(np.float32), 1.0)
 
-    v_stride = max(1, n_v + 1)
-    if n_e > 0:
-        raw_keys = _edge_keys(e_verts[:, 0], e_verts[:, 1], v_stride)
-        e_key_order = np.argsort(raw_keys)
-        e_keys_sorted = raw_keys[e_key_order]
-    else:
-        e_key_order = np.empty(0, dtype=np.int32)
-        e_keys_sorted = np.empty(0, dtype=np.int64)
+        p_tris = np.maximum(1, p_total - 2).astype(np.int32)
 
-    return _MeshArrays(
-        v_co=v_co,
-        p_start=p_start,
-        p_total=p_total,
-        p_mat=p_mat,
-        p_smooth=p_smooth,
-        l_vert=l_vert,
-        e_verts=e_verts,
-        e_sharp=e_sharp,
-        e_seam=e_seam,
-        tris=tris,
-        tri_poly_idx=tri_poly_idx,
-        p_normals=p_normals,
-        p_areas=p_areas,
-        p_centroids=p_centroids,
-        p_tris=p_tris,
-        uv_layers=uv_layers,
-        materials=list(mesh.materials),
-        e_keys_sorted=e_keys_sorted,
-        e_key_order=e_key_order,
-        v_stride=v_stride,
-    )
+        v_stride = max(1, n_v + 1)
+        if n_e > 0:
+            raw_keys = _edge_keys(e_verts[:, 0], e_verts[:, 1], v_stride)
+            e_key_order = np.argsort(raw_keys)
+            e_keys_sorted = raw_keys[e_key_order]
+        else:
+            e_key_order = np.empty(0, dtype=np.int32)
+            e_keys_sorted = np.empty(0, dtype=np.int64)
+
+        return _MeshArrays(
+            v_co=v_co,
+            p_start=p_start,
+            p_total=p_total,
+            p_mat=p_mat,
+            p_smooth=p_smooth,
+            l_vert=l_vert,
+            e_verts=e_verts,
+            e_sharp=e_sharp,
+            e_seam=e_seam,
+            tris=tris,
+            tri_poly_idx=tri_poly_idx,
+            p_normals=p_normals,
+            p_areas=p_areas,
+            p_centroids=p_centroids,
+            p_tris=p_tris,
+            uv_layers=uv_layers,
+            materials=materials,
+            e_keys_sorted=e_keys_sorted,
+            e_key_order=e_key_order,
+            v_stride=v_stride,
+        )
+
+    return finish
 
 
 def _compute_interior_edge_data(
@@ -970,6 +984,35 @@ def separate_mesh_object(
     config: SeparateConfig | None = None,
 ) -> SeparateReport:
     """Separate ``obj`` into organized sub-collections under ``<ObjName>_PolyGone_Parts``."""
+    steps = iter_separate_mesh_object(context, obj, config)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def _off_thread(fn: Callable[..., _T], *args: Any) -> Generator[None, None, _T]:
+    """Run ``fn`` on another thread, yielding while it works. ``fn`` must not use Blender data."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(fn, *args)
+        while True:
+            try:
+                return future.result(timeout=0.01)
+            except FutureTimeoutError:
+                yield
+
+
+def iter_separate_mesh_object(
+    context: bpy.types.Context,
+    obj: bpy.types.Object,
+    config: SeparateConfig | None = None,
+) -> Generator[None, None, SeparateReport]:
+    """Do the work of ``separate_mesh_object`` in short steps, so a window can keep drawing.
+
+    Nothing in the scene changes until the last step, so closing the generator before that leaves
+    everything as it was.
+    """
     if obj is None or getattr(obj, "type", None) != "MESH" or getattr(obj, "data", None) is None:
         raise TypeError(f"Expected MESH object, got {getattr(obj, 'type', None)!r}")
 
@@ -1022,10 +1065,12 @@ def separate_mesh_object(
                 flip_winding = False
                 part_matrix = obj.matrix_world.copy()
 
-            arrays = _read_mesh_arrays(work_mesh, scale_vec=scale_vec, flip_winding=flip_winding)
+            finish_arrays = _read_mesh_arrays(work_mesh, scale_vec=scale_vec, flip_winding=flip_winding)
         finally:
             bpy.data.meshes.remove(work_mesh)
 
+        yield
+        arrays = yield from _off_thread(finish_arrays)
         n_p = int(arrays.p_total.shape[0])
         initial_tris = int(arrays.p_tris.sum()) if n_p > 0 else 0
         if n_p == 0 or arrays.tris.shape[0] == 0:
@@ -1040,23 +1085,10 @@ def separate_mesh_object(
                 warnings=warnings,
             )
 
-        backup_name = ""
-        if cfg.keep_backup:
-            existing_backup_name = obj.get(BACKUP_PROP_KEY)
-            existing_backup = (
-                bpy.data.objects.get(existing_backup_name) if existing_backup_name else None
-            )
-            if (
-                existing_backup is not None
-                and existing_backup.get("poly_gone_source_name") == source_name
-            ):
-                backup_name = str(existing_backup.name)
-            else:
-                backup_obj = backup_original_object(context, obj)
-                backup_name = backup_obj.name
-
         # Build connected polygon islands via pure-NumPy Union-Find (skip degenerate 0-tri polys).
-        tri_labels, num_islands = find_triangle_islands_numpy(arrays.tris, arrays.v_co.shape[0])
+        tri_labels, num_islands = yield from _off_thread(
+            find_triangle_islands_numpy, arrays.tris, arrays.v_co.shape[0]
+        )
         poly_island = np.full(n_p, -1, dtype=np.int32)
         poly_island[arrays.tri_poly_idx] = tri_labels
 
@@ -1066,7 +1098,7 @@ def separate_mesh_object(
             if isl_polys.size > 0:
                 island_groups.append(isl_polys)
 
-        edge_data = _compute_interior_edge_data(arrays)
+        edge_data = yield from _off_thread(_compute_interior_edge_data, arrays)
 
         def _resolve_zone(poly_idx: np.ndarray) -> str:
             if surf_type in ("HARD_SURFACE", "ORGANIC"):
@@ -1113,7 +1145,8 @@ def separate_mesh_object(
                     surf_type == "AUTO_DETECT"
                     and mode in ("AUTO", "BY_SURFACE_ZONE")
                 ):
-                    raw_parts.extend(_split_mixed_island_by_zones(isl_polys, arrays, edge_data, cfg))
+                    zones = yield from _off_thread(_split_mixed_island_by_zones, isl_polys, arrays, edge_data, cfg)
+                    raw_parts.extend(zones)
                 else:
                     raw_parts.append((_resolve_zone(isl_polys), isl_polys, False))
 
@@ -1166,6 +1199,32 @@ def separate_mesh_object(
                         has_open_cut=is_cut,
                     )
                 )
+
+        # Build every part first. The scene changes only after this, in one go.
+        part_meshes: list[bpy.types.Mesh] = []
+        try:
+            for sp in specs:
+                part_meshes.append(_extract_submesh_from_arrays("_PolyGone_Part", sp.poly_indices, arrays))
+                yield
+        except BaseException:
+            for mesh in part_meshes:
+                bpy.data.meshes.remove(mesh)
+            raise
+
+        backup_name = ""
+        if cfg.keep_backup:
+            existing_backup_name = obj.get(BACKUP_PROP_KEY)
+            existing_backup = (
+                bpy.data.objects.get(existing_backup_name) if existing_backup_name else None
+            )
+            if (
+                existing_backup is not None
+                and existing_backup.get("poly_gone_source_name") == source_name
+            ):
+                backup_name = str(existing_backup.name)
+            else:
+                backup_obj = backup_original_object(context, obj)
+                backup_name = backup_obj.name
 
         # Remove stale prior <ObjName>_PolyGone_Parts (including 63-byte truncated names).
         if cfg.replace_existing_parts:
@@ -1239,7 +1298,8 @@ def separate_mesh_object(
                 created_subcols[sub_name] = sub_col
 
             part_name = f"{source_name}_{part_suffix}"
-            part_mesh = _extract_submesh_from_arrays(f"{part_name}_Mesh", sp.poly_indices, arrays)
+            part_mesh = part_meshes[idx - 1]
+            part_mesh.name = f"{part_name}_Mesh"
             part_obj = bpy.data.objects.new(part_name, part_mesh)
             part_obj.matrix_world = part_matrix
 

@@ -52,6 +52,9 @@ _SMOOTH_REFLOW_ITERATIONS = 3
 _SMOOTH_REFLOW_FACTOR = 0.4
 
 
+_MAX_QUADLOOM_INPUT_TRIS = 120_000
+
+
 @dataclass(frozen=True, slots=True)
 class RearrangeConfig:
     """Configuration for ``rearrange_mesh_object``."""
@@ -428,6 +431,24 @@ def _project_relax_and_transfer(
 
     uv_warnings = transfer_attributes_bvh(ref_mesh, cand_mesh)
     return projected, uv_warnings
+
+
+def _lighter_copy(context: bpy.types.Context, mesh: bpy.types.Mesh, max_tris: int) -> bpy.types.Mesh:
+    """Return a copy of ``mesh`` with at most about ``max_tris`` triangles and the same shape."""
+    tmp_obj = _make_temp_object(context, "_PolyGone_Rearrange_Light_Tmp", mesh.copy())
+    base = tmp_obj.data
+    try:
+        mod = tmp_obj.modifiers.new(name="PG_Lighter", type="DECIMATE")
+        mod.ratio = max_tris * 0.99 / max(1, _count_mesh_tris(base))
+        mod.delimit = {"SHARP", "SEAM", "MATERIAL"}
+        depsgraph = context.evaluated_depsgraph_get()
+        depsgraph.update()
+        return bpy.data.meshes.new_from_object(
+            tmp_obj.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph
+        )
+    finally:
+        _remove_temp_object(tmp_obj, remove_mesh=False)
+        _remove_temp_mesh(base)
 
 
 def _try_quadloom_candidate(
@@ -988,6 +1009,7 @@ def rearrange_mesh_object(
     uv_warnings: list[str] = []
     cur_ref_mesh: bpy.types.Mesh | None = None
     backup_ref_mesh: bpy.types.Mesh | None = None
+    light_mesh: bpy.types.Mesh | None = None
     cand_mesh: bpy.types.Mesh | None = None
     committed = False
 
@@ -1087,11 +1109,14 @@ def rearrange_mesh_object(
                 warnings.append("SMOOTH_REFLOW failed; falling back to CLEAN_QUADS.")
                 mode_used = "CLEAN_QUADS"
 
+        is_dense = input_tris > _MAX_QUADLOOM_INPUT_TRIS
         if mode_used == "CLEAN_QUADS" and cand_mesh is None:
             if cfg.use_quadloom:
                 _emit_progress(progress_cb, 0.30, "Trying QuadLoom solver")
+                if is_dense:
+                    light_mesh = _lighter_copy(context, cur_ref_mesh, _MAX_QUADLOOM_INPUT_TRIS)
                 ql_mesh, ql_metrics, ql_w, ql_uv_w = _try_quadloom_candidate(
-                    cur_ref_mesh,
+                    light_mesh or cur_ref_mesh,
                     ref_mesh,
                     target_quads=target_quads,
                     input_tris=input_tris,
@@ -1126,6 +1151,7 @@ def rearrange_mesh_object(
 
             if cand_mesh is None or (
                 backend_used == "QUADLOOM"
+                and not is_dense  # Comparing would take minutes.
                 and after_metrics is not None
                 and after_metrics.val4_ratio is not None
                 and (after_metrics.val4_ratio < 0.90 or after_metrics.pole_6p > 0)
@@ -1233,6 +1259,7 @@ def rearrange_mesh_object(
         if not committed:
             _remove_temp_mesh(cand_mesh)
         _remove_temp_mesh(cur_ref_mesh)
+        _remove_temp_mesh(light_mesh)
         _remove_temp_mesh(backup_ref_mesh)
 
 

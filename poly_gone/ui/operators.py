@@ -14,20 +14,22 @@ from bpy.types import Operator
 import numpy as np
 
 from ..core.audit import MeshAuditReport, audit_mesh
-from ..core.occlusion import cull_occluded_object
+from ..core.occlusion import OcclusionConfig, OcclusionReport, cull_occluded_object
 from ..core.rearrange import (
     RearrangeConfig,
     RearrangeReport,
     rearrange_mesh_object,
 )
-from ..core.repair import RepairConfig, repair_mesh_object
+from ..core.repair import RepairConfig, RepairReport, repair_mesh_object
 from ..core.separate import (
     MergeConfig,
     SeparateConfig,
+    SeparateReport,
+    iter_separate_mesh_object,
     merge_separated_parts,
     separate_mesh_object,
 )
-from ..pipeline.background import BackgroundSession, create_responsive_session
+from ..pipeline.background import BackgroundSession, StepwiseSession, create_responsive_session
 from ..pipeline.batch import (
     BatchOptimizeReport,
     allocate_proportional_budgets,
@@ -65,6 +67,9 @@ from .progress import (
     trigger_ui_redraw,
     update_wm_progress,
 )
+
+# Above this size, repairing takes longer than starting a second Blender.
+_BACKGROUND_TOOL_TRIS = 150_000
 
 _ACTIVE_MODAL_ABORT: Callable[[], None] | None = None
 _VALID_ENGINE_OVERRIDES = frozenset({"HARD_SURFACE", "ORGANIC"})
@@ -437,8 +442,8 @@ def _build_per_object_batch_config(
 class _ShowsProgress:
     """Mixin: show the loading box and cursor percentage while an operator works.
 
-    An operator with ``_make_session`` runs in a hidden Blender. Any other one takes seconds at
-    most, so the box is drawn first and ``execute`` runs once it is on screen.
+    An operator whose ``_make_session`` returns a session works through it in short steps. Any
+    other one takes a moment at most, so the box is drawn first and ``execute`` runs after that.
     """
 
     busy_text = "Working"
@@ -497,11 +502,11 @@ class _ShowsProgress:
             return {"CANCELLED"}
         progress.follow_mouse(event)
         if event.type != "TIMER":
-            return {"PASS_THROUGH"}
+            return {"RUNNING_MODAL"} if getattr(self._session, "blocks_input", False) else {"PASS_THROUGH"}
 
         self._ticks += 1
         if self._session is None:
-            progress.update(fraction=0.1 * self._ticks, stage_label="Working, this takes a few seconds")
+            progress.update(fraction=0.1 * self._ticks, stage_label="Working, this takes a moment")
             update_wm_progress(0.1 * self._ticks, context)
             trigger_ui_redraw(context)
             if self._ticks < 4:  # Let the box reach the screen before the work starts.
@@ -777,14 +782,9 @@ class POLYGONE_OT_separate_mesh(_ShowsProgress, Operator):
     def poll(cls, context: bpy.types.Context) -> bool:
         return _active_mesh_object(context) is not None and not get_progress_state().active
 
-    def execute(self, context: bpy.types.Context) -> set[str]:
-        obj = _active_mesh_object(context)
-        if obj is None:
-            self.report({"WARNING"}, "Select a Mesh object to separate")
-            return {"CANCELLED"}
-
+    def _make_config(self, context: bpy.types.Context) -> SeparateConfig:
         settings = context.scene.poly_gone
-        cfg = SeparateConfig(
+        return SeparateConfig(
             separation_mode=settings.separation_mode,
             separation_surface_type=settings.separation_surface_type,
             keep_backup=settings.keep_backup,
@@ -792,8 +792,25 @@ class POLYGONE_OT_separate_mesh(_ShowsProgress, Operator):
             crease_angle_rad=settings.crease_angle,
             coplanar_angle_rad=settings.coplanar_angle,
         )
-        report = separate_mesh_object(context, obj, cfg)
 
+    def _make_session(self, context: bpy.types.Context, obj: bpy.types.Object) -> Any:
+        tris = _count_mesh_tris_fast(obj)
+        if tris < self.busy_min_tris:
+            return None
+        return StepwiseSession(iter_separate_mesh_object(context, obj, self._make_config(context)), tris)
+
+    def _finish_session(self, context: bpy.types.Context, session: Any) -> set[str]:
+        return self._show_report(context, session.report)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        obj = _active_mesh_object(context)
+        if obj is None:
+            self.report({"WARNING"}, "Select a Mesh object to separate")
+            return {"CANCELLED"}
+        return self._show_report(context, separate_mesh_object(context, obj, self._make_config(context)))
+
+    def _show_report(self, context: bpy.types.Context, report: SeparateReport) -> set[str]:
+        settings = context.scene.poly_gone
         if not report.created_objects:
             for warn in report.warnings:
                 self.report({"WARNING"}, warn)
@@ -966,9 +983,22 @@ class POLYGONE_OT_repair_mesh(_ShowsProgress, Operator):
     bl_options = {"REGISTER", "UNDO"}
     busy_text = "Repairing"
 
+    _obj_name: str = ""
+
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         return _active_mesh_object(context) is not None and not get_progress_state().active
+
+    def _make_session(self, context: bpy.types.Context, obj: bpy.types.Object) -> Any:
+        if _count_mesh_tris_fast(obj) < _BACKGROUND_TOOL_TRIS:
+            return None
+        self._obj_name = obj.name
+        settings = context.scene.poly_gone
+        cfg = RepairConfig(force_watertight=settings.force_watertight)
+        return BackgroundSession(context, obj, cfg, keep_backup=settings.keep_backup)
+
+    def _finish_session(self, context: bpy.types.Context, session: Any) -> set[str]:
+        return self._show_report(context, bpy.data.objects[self._obj_name], session.report)
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         obj = _active_mesh_object(context)
@@ -976,11 +1006,15 @@ class POLYGONE_OT_repair_mesh(_ShowsProgress, Operator):
             return {"CANCELLED"}
 
         _ensure_backup_if_enabled(context, obj)
-        settings = context.scene.poly_gone
-        report = repair_mesh_object(
-            obj,
-            RepairConfig(force_watertight=settings.force_watertight),
-        )
+        cfg = RepairConfig(force_watertight=context.scene.poly_gone.force_watertight)
+        return self._show_report(context, obj, repair_mesh_object(obj, cfg))
+
+    def _show_report(
+        self,
+        context: bpy.types.Context,
+        obj: bpy.types.Object,
+        report: RepairReport,
+    ) -> set[str]:
         _refresh_overlay_if_enabled(context, obj)
         self.report(
             {"INFO"},
@@ -999,9 +1033,21 @@ class POLYGONE_OT_cull_occluded(_ShowsProgress, Operator):
     bl_options = {"REGISTER", "UNDO"}
     busy_text = "Removing hidden parts from"
 
+    _obj_name: str = ""
+
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         return _active_mesh_object(context) is not None and not get_progress_state().active
+
+    def _make_session(self, context: bpy.types.Context, obj: bpy.types.Object) -> Any:
+        if _count_mesh_tris_fast(obj) < _BACKGROUND_TOOL_TRIS:
+            return None
+        self._obj_name = obj.name
+        keep_backup = context.scene.poly_gone.keep_backup
+        return BackgroundSession(context, obj, OcclusionConfig(), keep_backup=keep_backup)
+
+    def _finish_session(self, context: bpy.types.Context, session: Any) -> set[str]:
+        return self._show_report(context, bpy.data.objects[self._obj_name], session.report)
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         obj = _active_mesh_object(context)
@@ -1009,7 +1055,14 @@ class POLYGONE_OT_cull_occluded(_ShowsProgress, Operator):
             return {"CANCELLED"}
 
         _ensure_backup_if_enabled(context, obj)
-        report = cull_occluded_object(obj)
+        return self._show_report(context, obj, cull_occluded_object(obj))
+
+    def _show_report(
+        self,
+        context: bpy.types.Context,
+        obj: bpy.types.Object,
+        report: OcclusionReport,
+    ) -> set[str]:
         _refresh_overlay_if_enabled(context, obj)
         self.report(
             {"INFO"},

@@ -95,6 +95,16 @@ def main() -> None:
                 bpy.context, obj, config, progress_cb=lambda fraction, label: emit(1, 1, label, fraction)
             )
             result["changed"] = result["report"].success
+        elif job["kind"] == "REPAIR":
+            emit(0, 1, "Cleaning up the model", 0.0)
+            repair = importlib.import_module(job["package"] + ".core.repair")
+            result["report"] = repair.repair_mesh_object(obj, config)
+            result["changed"] = True
+        elif job["kind"] == "CULL":
+            emit(0, 1, "Looking for hidden parts", 0.0)
+            occlusion = importlib.import_module(job["package"] + ".core.occlusion")
+            result["report"] = occlusion.cull_occluded_object(obj, config)
+            result["changed"] = result["report"].culled_faces > 0
         else:
 
             class ReportingSession(runner.OptimizePipelineSession):

@@ -89,6 +89,8 @@ _QUALITY_LEVEL_RATIOS: dict[str, float] = {
 _VALID_QUALITY_LEVELS = frozenset(_QUALITY_LEVEL_RATIOS.keys())
 _MAX_KDTREE_REF_TRIS = 250_000
 _MIN_FLAT_REGION_RATIO = 0.01
+# QuadLoom refuses larger inputs. More input would not help: it lays out new faces anyway.
+_MAX_QUADLOOM_INPUT_TRIS = 120_000
 _MAX_QUAD_CORNER_RAD = math.radians(160.0)
 _MAX_QUADLOOM_RETRIES = 2
 _MAX_RETRY_SOLVE_SEC = 30.0
@@ -1297,6 +1299,17 @@ def _start_quadloom_job_for_bmesh(
         return (None, None, 0, 0, ["quadloom_native or bundled Python is unavailable."])
 
     safe_target_quads = max(12, int(target_quads))
+    if count_bmesh_tris(bm) > _MAX_QUADLOOM_INPUT_TRIS:
+        lighter = bm.copy()
+        try:
+            _run_delimited_decimate_modifier_on_bmesh(
+                bpy.context, lighter, target_tris=_MAX_QUADLOOM_INPUT_TRIS, lock_features=cfg.lock_features
+            )
+            if count_bmesh_tris(lighter) > _MAX_QUADLOOM_INPUT_TRIS:
+                return (None, None, 0, 0, ["The model is too dense for QuadLoom."])
+            return _start_quadloom_job_for_bmesh(lighter, materials, cfg, target_quads)
+        finally:
+            lighter.free()
     tmp_src_mesh = _make_temp_mesh_from_bmesh(bm, "_PolyGone_QL_Src_Tmp", materials=materials)
     try:
         src_attr = extract_mesh_transfer_source(tmp_src_mesh)
@@ -1326,7 +1339,7 @@ def _start_quadloom_job_for_bmesh(
             detect_sharp=cfg.lock_features,
             use_seams=True,
             timeout_sec=90.0,
-            max_input_tris=120_000,
+            max_input_tris=_MAX_QUADLOOM_INPUT_TRIS,
             transfer_attributes=True,
         )
         job = SubprocessQuadLoomJob(
@@ -1614,8 +1627,12 @@ def _run_organic_clean_quads_sync(
     materials: Any,
     cfg: OptimizePipelineConfig,
     target_quads: int,
+    is_dense: bool = False,
 ) -> tuple[str, list[str]]:
-    """Organic CLEAN_QUADS: QuadriFlow(smooth_normals) + Safe Project -> QuadLoom fallback."""
+    """Organic CLEAN_QUADS: QuadriFlow(smooth_normals) + Safe Project -> QuadLoom fallback.
+
+    On dense models QuadLoom goes first, because QuadriFlow takes minutes there.
+    """
     from ..core.remesh_organic import safe_project_bmesh_to_ref
 
     warnings: list[str] = []
@@ -1623,6 +1640,9 @@ def _run_organic_clean_quads_sync(
     try:
         bnd_before = sum(1 for e in ref_bm.edges if len(e.link_faces) == 1)
         diag = bmesh_bbox_diag(ref_bm)
+
+        if is_dense and _solve_with_quadloom(bm, ref_bm, materials, cfg, target_quads, warnings):
+            return ("QUADLOOM", warnings)
 
         work_bm = bm.copy()
         try:
@@ -1655,7 +1675,7 @@ def _run_organic_clean_quads_sync(
         finally:
             work_bm.free()
 
-        if _solve_with_quadloom(bm, ref_bm, materials, cfg, target_quads, warnings):
+        if not is_dense and _solve_with_quadloom(bm, ref_bm, materials, cfg, target_quads, warnings):
             return ("QUADLOOM", warnings)
         if _simplify_into_quads(bm, ref_bm, cfg, target_quads * 2, warnings):
             return ("SIMPLIFIED_QUADS", warnings)
@@ -1735,6 +1755,7 @@ class OptimizePipelineSession:
             obj.update_from_editmode()
 
         self.initial_tris = _count_mesh_tris(obj.data)
+        self._is_dense = self.initial_tris > _MAX_QUADLOOM_INPUT_TRIS
         self.created_backup_for_cancel: bool = False
         self.active_qem_job: SubprocessQEMJob | None = None
         self.active_quadloom_job: SubprocessQuadLoomJob | None = None
@@ -1815,7 +1836,7 @@ class OptimizePipelineSession:
             if mode == "HARD_SURFACE" and self.initial_tris > 120_000:
                 self._funnel_kind = "HS_DECIMATE"
                 self._coarse_funnel_used = True
-            elif mode == "ORGANIC" and self.initial_tris > 200_000:
+            elif mode == "ORGANIC" and self._is_dense:
                 if has_fast_simp:
                     self._funnel_kind = "ORGANIC"
                 else:
@@ -2184,8 +2205,7 @@ class OptimizePipelineSession:
                         )
                         self._backend_used = "DECIMATE_COLLAPSE" if ok else "NONE"
                     else:
-                        fb_backend, fb_warnings = _run_organic_clean_quads_sync(
-                            self._bm, materials, self.cfg, target_quads
+                        fb_backend, fb_warnings = _run_organic_clean_quads_sync(self._bm, materials, self.cfg, target_quads, self._is_dense
                         )
                         self._warnings.extend(fb_warnings)
                         self._backend_used = fb_backend
@@ -2212,8 +2232,7 @@ class OptimizePipelineSession:
                             curved_backend = "DECIMATE_COLLAPSE"
                         else:
                             c_quads = max(12, round(max(12, min(curved_tris, self.safe_target)) / 2))
-                            curved_backend, c_warnings = _run_organic_clean_quads_sync(
-                                curved_bm, materials, self.cfg, c_quads
+                            curved_backend, c_warnings = _run_organic_clean_quads_sync(curved_bm, materials, self.cfg, c_quads, self._is_dense
                             )
                             self._warnings.extend(c_warnings)
                         self._bm.clear()
@@ -2248,8 +2267,7 @@ class OptimizePipelineSession:
 
         if self.mode == "ORGANIC":
             self._engine_used = "ORGANIC"
-            backend, org_warnings = _run_organic_clean_quads_sync(
-                self._bm, materials, self.cfg, target_quads
+            backend, org_warnings = _run_organic_clean_quads_sync(self._bm, materials, self.cfg, target_quads, self._is_dense
             )
             self._warnings.extend(org_warnings)
             self._backend_used = backend
@@ -2284,7 +2302,7 @@ class OptimizePipelineSession:
             self._backend_used = backend
         elif org_indices and not hs_indices:
             self._engine_used = "ORGANIC"
-            backend, w_list = _run_organic_clean_quads_sync(self._bm, materials, self.cfg, target_quads)
+            backend, w_list = _run_organic_clean_quads_sync(self._bm, materials, self.cfg, target_quads, self._is_dense)
             self._warnings.extend(w_list)
             self._backend_used = backend
         elif hs_indices and org_indices:
@@ -2296,7 +2314,7 @@ class OptimizePipelineSession:
             org_bm = _extract_face_subset_bmesh(self._bm, org_indices)
             try:
                 hs_backend, hs_warnings = _run_hs_clean_quads_sync(hs_bm, materials, self.cfg, hs_quads)
-                org_backend, org_warnings = _run_organic_clean_quads_sync(org_bm, materials, self.cfg, org_quads)
+                org_backend, org_warnings = _run_organic_clean_quads_sync(org_bm, materials, self.cfg, org_quads, self._is_dense)
                 self._warnings.extend(hs_warnings)
                 self._warnings.extend(org_warnings)
                 self._bm.clear()
@@ -2315,7 +2333,7 @@ class OptimizePipelineSession:
                 backend, w_list = _run_hs_clean_quads_sync(self._bm, materials, self.cfg, target_quads)
             else:
                 self._engine_used = "ORGANIC"
-                backend, w_list = _run_organic_clean_quads_sync(self._bm, materials, self.cfg, target_quads)
+                backend, w_list = _run_organic_clean_quads_sync(self._bm, materials, self.cfg, target_quads, self._is_dense)
             self._warnings.extend(w_list)
             self._backend_used = backend
 
@@ -2647,8 +2665,8 @@ class OptimizePipelineSession:
             self.stage_label = "Coarse Decimate Pass 2"
             assert self._tmp_coarse_obj is not None
             stage2_target = max(self.safe_target * 2, self.cfg.coarse_stage2_target)
-            if self.topology_goal == "CLEAN_QUADS" and self.mode == "HARD_SURFACE":
-                stage2_target = min(stage2_target, 120_000)
+            if self.topology_goal == "CLEAN_QUADS":
+                stage2_target = max(self.safe_target, _MAX_QUADLOOM_INPUT_TRIS)
             elif self.mode == "ORGANIC":
                 stage2_target = min(stage2_target, max(4, self.cfg.coarse_stage2_target))
 
