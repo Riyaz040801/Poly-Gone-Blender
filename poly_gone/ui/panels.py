@@ -144,6 +144,10 @@ def _draw_result_card(
     shape_col = box.column(align=True)
     shape_col.alert = not is_ok
     shape_col.label(text=shape_text, icon="CHECKMARK" if is_ok else "ERROR")
+    if "SIMPLIFIED_QUADS" in opt.backend_used:
+        box.label(text="Some triangles stay, to keep the shape", icon="INFO")
+    if opt.raised_from_tris:
+        box.label(text=f"Used more than {opt.raised_from_tris:,} triangles to keep the shape", icon="INFO")
     if not is_ok:
         shape_col.label(text="Click Restore Original, then")
         shape_col.label(text="try more detail or another type.")

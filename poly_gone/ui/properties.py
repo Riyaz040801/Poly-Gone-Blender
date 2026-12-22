@@ -74,6 +74,7 @@ class PolyGoneOptimizeResult(PropertyGroup):
     summary_text: StringProperty(default="")
     kept_original: BoolProperty(default=False)
     keep_reason: StringProperty(default="")
+    raised_from_tris: IntProperty(default=0, min=0)
     topology_goal: StringProperty(default="CLEAN_QUADS")
     val4_ratio: FloatProperty(default=-1.0)
     pole_6p: IntProperty(default=0)

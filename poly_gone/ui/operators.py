@@ -287,6 +287,7 @@ def _populate_optimize_state(
     opt_state.warnings_text = "; ".join(report.warnings) if report.warnings else ""
     opt_state.kept_original = report.kept_original
     opt_state.keep_reason = report.keep_reason
+    opt_state.raised_from_tris = report.raised_from_tris
     opt_state.summary_text = _format_goal_summary(
         report.initial_tris,
         report.final_tris,
@@ -338,6 +339,7 @@ def _populate_rearrange_state(
     combined_warnings = (*report.warnings, *report.uv_warnings)
     opt_state.warnings_text = "; ".join(combined_warnings) if combined_warnings else ""
     opt_state.kept_original = not report.success
+    opt_state.raised_from_tris = 0
     opt_state.keep_reason = "" if report.success else "No better face layout was found"
     opt_state.summary_text = _format_goal_summary(
         initial_tris,

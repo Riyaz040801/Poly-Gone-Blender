@@ -27,6 +27,11 @@ _LOST_PART_GAP_RATIO = 0.25
 _MAX_SAMPLES_PER_PART = 64
 # Remeshers leave the odd folded quad in tight corners; more than this share is visible damage.
 _MAX_FOLDED_RATIO = 0.005
+# Thin walls: how many places to measure, and how much of the original thickness must remain.
+_MAX_WALL_SAMPLES = 2000
+_MIN_WALL_SAMPLES = 8
+_MIN_WALL_KEPT_RATIO = 0.4
+_MAX_BROKEN_WALL_RATIO = 0.08
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +107,44 @@ def _count_lost_parts(
     return lost
 
 
+def _breaks_thin_walls(ref_bm: bmesh.types.BMesh, out_bm: bmesh.types.BMesh, max_wall: float) -> bool:
+    """Return True when walls thinner than ``max_wall`` collapse, turn inside out, or open up.
+
+    The overall shape error cannot see this, because both sides of such a wall are closer
+    together than the error it allows.
+    """
+    ref_bm.faces.ensure_lookup_table()
+    ref_bm.faces.index_update()
+    part_of = {f.index: i for i, island in enumerate(collect_face_islands(ref_bm)) for f in island}
+    ref_bvh = BVHTree.FromBMesh(ref_bm, epsilon=0.0)
+    out_bvh = BVHTree.FromBMesh(out_bm, epsilon=0.0)
+    nudge = max_wall * 1e-4
+    faces = ref_bm.faces[:]
+    thin = broken = 0
+    for face in faces[:: max(1, len(faces) // _MAX_WALL_SAMPLES)]:
+        normal, start = face.normal, face.calc_center_median()
+        if normal.length_squared < 0.5:
+            continue
+        _, back, back_idx, wall = ref_bvh.ray_cast(start - normal * nudge, -normal, max_wall)
+        if back is None or back.dot(normal) > -0.7 or wall < max_wall * 0.1:
+            continue
+        if part_of.get(back_idx) != part_of.get(face.index):
+            continue  # Two parts that touch, not a wall.
+        # Look through the result from just outside: in through one side, out through the other.
+        origin = start + normal * max_wall * 0.5
+        if ref_bvh.ray_cast(origin, -normal, max_wall)[2] != face.index:
+            continue  # Something else is in front, so this view says nothing about the wall.
+        thin += 1
+        entry, front, _, _ = out_bvh.ray_cast(origin, -normal, max_wall * 2.0)
+        if entry is None or front.dot(normal) <= 0.0:
+            broken += 1
+            continue
+        _, back, _, new_wall = out_bvh.ray_cast(entry - normal * nudge, -normal, max_wall * 2.0)
+        if back is None or back.dot(normal) >= 0.0 or new_wall < wall * _MIN_WALL_KEPT_RATIO:
+            broken += 1
+    return thin >= _MIN_WALL_SAMPLES and broken > thin * _MAX_BROKEN_WALL_RATIO
+
+
 def _is_folded_over(face: bmesh.types.BMFace) -> bool:
     """Return True when a quad's two triangles face opposite ways whichever diagonal splits it.
 
@@ -160,6 +203,8 @@ def evaluate_result(
         lost = _count_lost_parts(ref_bm, out_bm, diag)
         if lost:
             reasons.append(f"It would lose {lost} separate part{'s' if lost > 1 else ''}")
+        if _breaks_thin_walls(ref_bm, out_bm, diag * limit / 100.0):
+            reasons.append("It would break thin walls")
         min_opening = diag * _MIN_OPENING_SIZE_RATIO
         closed = _count_openings(ref_bm, min_opening) - _count_openings(out_bm, min_opening)
         if closed > 0:

@@ -2170,16 +2170,17 @@ class TestPolyGonePhase7(unittest.TestCase):
         settings.ui_mode = "SIMPLE"
         settings.engine_mode = "HYBRID_AUTO"
         settings.quality_level = "MEDIUM"
-        for goal in ("CLEAN_QUADS", "KEEP_FLAT"):
-            settings.topology_goal = goal
+        settings.topology_goal = "CLEAN_QUADS"
+        # Every solver damages this part. Without the last resort there is no good result left.
+        with mock.patch("poly_gone.pipeline.runner._simplify_into_quads", return_value=False):
             self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
-            opt = bpy.context.scene.poly_gone_opt
-            self.assertLessEqual(opt.max_error_pct, 2.5)
-            self.assertTrue(opt.kept_original, goal)
-            self.assertTrue(opt.keep_reason)
-            self.assertEqual([tuple(v.co) for v in obj.data.vertices], before)
-            # Nothing changed, so there must be nothing to restore.
-            self.assertFalse(bpy.ops.poly_gone.restore_backup.poll())
+        opt = bpy.context.scene.poly_gone_opt
+        self.assertLessEqual(opt.max_error_pct, 2.5)
+        self.assertTrue(opt.kept_original)
+        self.assertTrue(opt.keep_reason)
+        self.assertEqual([tuple(v.co) for v in obj.data.vertices], before)
+        # Nothing changed, so there must be nothing to restore.
+        self.assertFalse(bpy.ops.poly_gone.restore_backup.poll())
         # A goal this model can reach still works and clears the message.
         settings.topology_goal = "ULTRA_LOW"
         self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
@@ -2380,6 +2381,89 @@ class TestPolyGonePhase7(unittest.TestCase):
         self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
         self.assertFalse(opt.kept_original)
         self.assertIn("Vertex groups changed", opt.warnings_text)
+
+    def test_small_mechanical_part_works_at_every_detail_level(self) -> None:
+        settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "SIMPLE"
+        for goal, level, max_error in (
+            ("CLEAN_QUADS", "LOW", 2.5),
+            ("CLEAN_QUADS", "MEDIUM", 2.5),
+            ("CLEAN_QUADS", "HIGH", 2.5),
+            ("KEEP_FLAT", "MEDIUM", 0.05),
+        ):
+            with self.subTest(goal=goal, level=level):
+                _clear_scene()
+                obj = self._make_bracket()
+                before = sum(len(p.vertices) - 2 for p in obj.data.polygons)
+                settings.topology_goal = goal
+                settings.quality_level = level
+                self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
+                opt = bpy.context.scene.poly_gone_opt
+                self.assertFalse(opt.kept_original, opt.keep_reason)
+                self.assertLessEqual(opt.max_error_pct, max_error)
+                self.assertLess(sum(len(p.vertices) - 2 for p in obj.data.polygons), before)
+                self.assertEqual(opt.folded_quad_count, 0)
+                self.assertGreater(opt.quad_ratio, 25.0)
+
+    def test_flatness_is_judged_by_area(self) -> None:
+        runner = importlib.import_module("poly_gone.pipeline.runner")
+        shapes = {"bracket": self._make_bracket()}
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=48)
+        shapes["ball"] = bpy.context.object
+        ratios = {}
+        for name, obj in shapes.items():
+            bm = bmesh.new()
+            bm.from_mesh(obj.data)
+            ratios[name] = runner._island_flat_area_ratio(list(bm.faces))
+            bm.free()
+        self.assertGreater(ratios["bracket"], 0.75)
+        self.assertLess(ratios["ball"], 0.1)
+
+    def test_target_is_raised_when_the_shape_needs_it(self) -> None:
+        runner = importlib.import_module("poly_gone.pipeline.runner")
+        cfg = runner.OptimizePipelineConfig(max_deviation_pct=2.5)
+        self.assertGreater(runner._denser_quad_target(100, 7.8, 0.0, 10_000, cfg), 125)
+        self.assertEqual(runner._denser_quad_target(100, 7.5, 7.8, 10_000, cfg), 0)  # no progress
+        self.assertEqual(runner._denser_quad_target(100, 7.8, 0.0, 220, cfg), 0)  # no room left
+        self.assertEqual(runner._denser_quad_target(100, 0.0, 0.0, 10_000, cfg), 0)  # not measured
+
+        bpy.ops.mesh.primitive_torus_add(major_segments=48, minor_segments=12, minor_radius=0.2)
+        obj = bpy.context.object
+        report = runner.run_optimize_pipeline(
+            bpy.context,
+            obj,
+            runner.OptimizePipelineConfig(target_tris=24, topology_goal="ULTRA_LOW", max_deviation_pct=2.5),
+        )
+        self.assertFalse(report.kept_original, report.keep_reason)
+        self.assertEqual(report.raised_from_tris, 24)
+        self.assertGreater(report.final_tris, 24)
+        self.assertLess(report.final_tris, report.initial_tris)
+        self.assertLessEqual(report.budget.deviation.max_error_pct, 2.5)
+
+    def test_gate_refuses_broken_thin_walls(self) -> None:
+        gate = importlib.import_module("poly_gone.core.result_gate")
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=24)
+        obj = bpy.context.object
+        good = bmesh.new()
+        good.from_mesh(obj.data)
+        bmesh.ops.delete(good, geom=[v for v in good.verts if v.co.z > 0.6], context="VERTS")
+        outer = list(good.verts)
+        inner = bmesh.ops.solidify(good, geom=good.faces[:], thickness=0.03)["geom"]
+        inner_verts = [g for g in inner if isinstance(g, bmesh.types.BMVert)]
+        self.assertTrue(outer and inner_verts)
+        good.normal_update()
+        self.assertTrue(gate.evaluate_result(good, good).ok)
+
+        crossed = good.copy()
+        crossed.verts.ensure_lookup_table()
+        for vert in inner_verts:  # Push the inner side out through the outer side.
+            twin = crossed.verts[vert.index]
+            twin.co += twin.co.normalized() * (0.05 if twin.co.length < 0.99 else -0.05)
+        crossed.normal_update()
+        verdict = gate.evaluate_result(good, crossed)
+        self.assertIn("It would break thin walls", verdict.reasons)
+        good.free()
+        crossed.free()
 
     def _run_background(self, session: object, timeout: float = 120.0) -> str:
         deadline = time.monotonic() + timeout
