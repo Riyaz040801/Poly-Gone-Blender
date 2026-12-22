@@ -12,21 +12,25 @@ $Wheels = @(
         Name = "manifold3d-4.0.0-cp311-cp311-win_amd64.whl"
         Url  = "https://files.pythonhosted.org/packages/d3/1c/0628dd35b5c777eecf0ac0c4e7df6d5ac9a6eb9fe7f803302fd52f204330/manifold3d-4.0.0-cp311-cp311-win_amd64.whl"
         PyTag = "311"
+        Sha256 = "7297CD09E8F6DB5B8C3DDE750034DE03D45E5EB3AB253A9BEE004A50145C88C7"
     },
     @{
         Name = "manifold3d-4.0.0-cp313-cp313-win_amd64.whl"
         Url  = "https://files.pythonhosted.org/packages/53/45/40aa35698e47ebef0711200922ec58fbe54e578e70fa2f50fbd42d890e74/manifold3d-4.0.0-cp313-cp313-win_amd64.whl"
         PyTag = "313"
+        Sha256 = "44908EEA96F3E1EE6E59892C2F5E8E530EA59C7E05F6F590376CB68199F9EFD7"
     },
     @{
         Name = "fast_simplification-0.2.0-cp311-cp311-win_amd64.whl"
         Url  = "https://files.pythonhosted.org/packages/83/d4/a5604279d507b3cb9f06868f2bb49b8d7d8fc9de197c624bc165222a8589/fast_simplification-0.2.0-cp311-cp311-win_amd64.whl"
         PyTag = "311"
+        Sha256 = "C83791C8AF1DB1156753A3CB723E4EEFFC2BF9FC46751894C90338D6FC7F779C"
     },
     @{
         Name = "fast_simplification-0.2.0-cp313-cp313-win_amd64.whl"
         Url  = "https://files.pythonhosted.org/packages/9b/bb/93f22f95086c6a74072420aa6220912f124699a78c682e54e35cf0b7a66b/fast_simplification-0.2.0-cp313-cp313-win_amd64.whl"
         PyTag = "313"
+        Sha256 = "FE735BD246D54CB7818695B0DF68CE9ABB1F7FABE8EDD651559BDA86466D8B3F"
     },
     @{
         Name   = "quadloom_native-0.5.0-cp311-abi3-win_amd64.whl"
@@ -45,14 +49,12 @@ foreach ($w in $Wheels) {
         Write-Host "Cached $($w.Name)" -ForegroundColor DarkGray
     }
 
-    if ($w.ContainsKey("Sha256") -and $w.Sha256) {
-        $actual = (Get-FileHash -Path $dest -Algorithm SHA256).Hash
-        if ($actual -ne $w.Sha256) {
-            Remove-Item $dest -Force -ErrorAction SilentlyContinue
-            throw "SHA-256 mismatch for $($w.Name): expected $($w.Sha256), got $actual"
-        }
-        Write-Host "Verified SHA-256 for $($w.Name)" -ForegroundColor DarkGreen
+    $actual = (Get-FileHash -Path $dest -Algorithm SHA256).Hash
+    if ($actual -ne $w.Sha256) {
+        Remove-Item $dest -Force -ErrorAction SilentlyContinue
+        throw "SHA-256 mismatch for $($w.Name): expected $($w.Sha256), got $actual"
     }
+    Write-Host "Verified SHA-256 for $($w.Name)" -ForegroundColor DarkGreen
 
     if ($ExtractDev) {
         $tags = if ($w.ContainsKey("PyTags")) { $w.PyTags } else { @($w.PyTag) }

@@ -1,8 +1,10 @@
 param(
     [string[]]$BlenderExe = @(
         "C:\Program Files\Blender Foundation\Blender 4.5\blender.exe",
+        "C:\Program Files\Blender Foundation\Blender 5.1\blender.exe",
         "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"
     ),
+    [switch]$ModelMatrix,
     [switch]$BuildExtension,
     [switch]$VerifyInstall
 )
@@ -10,6 +12,7 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $TestScript = Join-Path $RepoRoot "poly_gone\tests\run_tests.py"
+$MatrixScript = Join-Path $RepoRoot "poly_gone\tests\model_matrix.py"
 
 $ValidBlenders = @()
 foreach ($exe in $BlenderExe) {
@@ -29,6 +32,14 @@ foreach ($exe in $ValidBlenders) {
     & $exe --factory-startup -b --python-exit-code 1 --python $TestScript
     if ($LASTEXITCODE -ne 0) {
         throw "Tests failed on $exe with exit code $LASTEXITCODE"
+    }
+
+    if ($ModelMatrix) {
+        Write-Host "=== Running the model matrix on $exe ===" -ForegroundColor Cyan
+        & $exe --factory-startup -b --python-exit-code 1 --python $MatrixScript
+        if ($LASTEXITCODE -ne 0) {
+            throw "Model matrix failed on $exe with exit code $LASTEXITCODE"
+        }
     }
 }
 

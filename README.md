@@ -1,51 +1,64 @@
-# Poly Gone (v0.1.0)
+# Poly Gone (v0.2.0)
 
-Feature-aware 3D mesh optimizer, topology healer, and edge-flow remesher for **Blender 4.2 LTS+ and 5.x (Windows x64)**.
+Makes heavy 3D models lighter in Blender without breaking them. For **Blender 4.5 LTS and 5.x (Windows x64)**.
 
-## Features
+## Quick start
 
-- **Mesh Diagnostic Audit**: Evaluates triangle/quad/n-gon counts, non-manifold edges, 6+ valence poles, coplanar bloat edges, estimated occluded-interior ratio, a `0–100` health score, and recommends `HYBRID_AUTO`, `HARD_SURFACE`, or `ORGANIC`.
-- **Pre-Pass Healing & Occlusion Culling**: Scale-aware vertex welding, loose/degenerate cleanup, fin splitting, `manifold3d` boolean union (with optional `Force Watertight`), and BVH visibility culling of completely occluded interior shells.
-- **Dual & Hybrid Remeshing Engines**:
-  - **Hard-Surface**: Coplanar dissolution, sharp crease & circular-hole boundary locking, and triangle-to-quad joining.
-  - **Organic Quad**: QuadriFlow field-aligned quad remeshing (or optional external QuadWild binary configured in Add-on Preferences) with pole cleanup and shrinkwrap projection.
-  - **Hybrid Auto**: Classifies islands into hard-surface vs. organic zones, routes each to its specialized solver, enforces X/Y/Z symmetry, and meets strict triangle budgets via `fast_simplification` with bidirectional BVH drift metrics.
-- **Non-Destructive Backup Stack**: Snapshots original meshes into the hidden `_PolyGone_Backups` collection for one-click single-object or batch restoration.
-- **Presets & JSON Import/Export**:
-  - Built-in profiles: **Game Asset** (`GAME_ASSET`), **Sub-D Ready** (`SUBD_READY`), **3D Print Watertight** (`PRINT_WATERTIGHT`), and **AI Mesh Cleanup** (`AI_CLEANUP`).
-  - **Export Preset JSON** / **Import Preset JSON** in Advanced mode with schema validation and numeric clamping.
-- **Viewport Diagnostic Overlay & Guide Creases**:
-  - Toggleable `SpaceView3D` overlay (`Show Overlay` / `Refresh`) displaying sharp/guide creases, non-manifold defect edges, 6+ valence poles, and a surface drift heatmap (`green → yellow → red`) against the backup snapshot.
-  - Edit Mode **Guide Creases** (`Mark` / `Clear`) to lock or clear seam+sharp guide edges before remeshing.
-- **Batch Optimize / Restore**: Processes `Selected` objects or a target `Collection` in one pass with per-object error isolation, automatically skipping `_PolyGone_Backups` and `*_PG_Backup` objects.
+1. In Blender, open **Edit > Preferences > Get Extensions**, choose **Install from Disk** in the menu, and pick the `poly_gone-*.zip` file.
+2. Select a model and open the **Poly Gone** tab in the 3D view sidebar (press `N`).
+3. Pick a goal and a detail level, then press **Optimize Model**.
 
-## Architecture
+| Goal | What you get |
+| :-- | :-- |
+| **Easy to Edit** | Clean four-sided faces that follow the shape |
+| **Clean Flat Faces** | Flat areas stay flat with few faces. Best for machines and buildings |
+| **Fewest Faces** | The lowest face count. Best for games and distant objects |
 
-- `poly_gone/` — Blender Extension (`blender_manifest.toml`, bundled `manifold3d` 4.0.0 & `fast_simplification` 0.2.0 wheels for Python 3.11 / 3.13)
-  - `core/` — Geometry diagnostics (`audit.py`), healing (`repair.py`), occlusion culling (`occlusion.py`), classification (`classify.py`), hard-surface/organic remeshers, symmetry, and budget enforcement (`budget.py`)
-  - `pipeline/` — Presets & JSON I/O (`presets.py`), batch runner (`batch.py`), backup/rollback pipeline (`runner.py`), and solver backends (`solver_backends.py`)
-  - `ui/` — `Poly Gone` 3D Viewport N-Panel (`Simple` / `Advanced`), Scene properties, operators, and `OverlayManager` (`overlay.py`)
-  - `tests/` — Headless Blender regression suite (`run_tests.py`) and dirty-mesh benchmark corpus (`benchmark.py`)
-- `scripts/` — Wheel fetcher (`fetch_wheels.ps1`) and test/build/install runner (`run_tests.ps1`)
+While it works, a box and the cursor show the progress. Press **Esc** to stop.
 
-## Local & CI Verification
+## What it protects
 
-1. **Fetch & extract bundled wheels for local Blender testing** (one-time or after clean checkout):
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File ".\scripts\fetch_wheels.ps1" -ExtractDev
-   ```
-2. **Run full test suite, build extension `.zip`, and verify clean install across Blender 4.5 & 5.3**:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File ".\scripts\run_tests.ps1" -BuildExtension -VerifyInstall
-   ```
-3. **Run the dirty-mesh benchmark corpus standalone**:
-   ```powershell
-   & "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --factory-startup -b --python-exit-code 1 --python ".\poly_gone\tests\benchmark.py"
-   ```
-4. **Lint Python syntax & `blender_manifest.toml`** (mirrors `.github/workflows/ci.yml`):
-   ```powershell
-   python -m compileall -q poly_gone
-   ```
-   ```python
-   import tomllib; from pathlib import Path; tomllib.load(Path("poly_gone/blender_manifest.toml").open("rb"))
-   ```
+- **Shape:** every result is compared with your original. If it is damaged, your model is left as it was and you are told why.
+- **Rigs:** vertex groups, shape keys, materials and UVs are carried over.
+- **Thin walls, holes and rims:** when a target is too low to keep the shape, more triangles are used and the panel says so.
+- **Your original:** a copy is kept in a hidden collection. **Restore Original** brings it back.
+
+## Other tools
+
+- **Check Model** and **Check View** find problems and mark them on the model.
+- **Repair Mesh** and **Remove Hidden Parts** clean a model up without optimizing it.
+- **Rebuild Faces** replaces a messy layout and keeps roughly the same face count.
+- **Split Model into Parts** and **Join Parts Again** help with very large models.
+- **Optimize All** handles several models, or a whole collection.
+- **Expert** mode shows every setting, ready-made profiles, and saving or loading settings as a file.
+
+## Known limits
+
+- Small models with many holes keep some triangles even with **Easy to Edit**, because turning them all into quads would change the shape.
+- Vertex group weights can shift after a large reduction. The panel tells you when to check them.
+- Windows only for now, because the bundled solvers are built for Windows.
+
+## For developers
+
+- `poly_gone/core/` - geometry work: checks, repair, splitting, solvers, rig carry-over, and the result gate
+- `poly_gone/pipeline/` - the optimize pipeline, hidden-Blender jobs, profiles, and batch runs
+- `poly_gone/ui/` - panel, operators, progress box, and Check View
+- `poly_gone/tests/` - test suite, benchmark, and model matrix
+
+Get the bundled wheels once. Each download is checked against a pinned hash:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ".\scripts\fetch_wheels.ps1" -ExtractDev
+```
+
+Run the tests and the model matrix, build the extension, and check that it installs. CI runs the same script on Blender 4.5, 5.1 and 5.3:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ".\scripts\run_tests.ps1" -ModelMatrix -BuildExtension -VerifyInstall
+```
+
+Test your own models. Every model in the folder is tried with every goal and level, and the files are never changed:
+
+```powershell
+& "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --factory-startup -b --python-exit-code 1 --python ".\poly_gone\tests\model_matrix.py" -- --folder "C:\path\to\models"
+```

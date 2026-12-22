@@ -56,6 +56,7 @@ jobs:
   blender-windows:
     name: Blender ${{ matrix.blender.version }} (Windows)
     runs-on: windows-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +64,9 @@ jobs:
           - version: "4.5.9"
             url: "https://download.blender.org/release/Blender4.5/blender-4.5.9-windows-x64.zip"
             py_tag: "311"
+          - version: "5.1.2"
+            url: "https://download.blender.org/release/Blender5.1/blender-5.1.2-windows-x64.zip"
+            py_tag: "313"
           - version: "5.3.1"
             url: "https://download.blender.org/release/Blender5.3/blender-5.3.1-windows-x64.zip"
             py_tag: "313"
@@ -115,10 +119,10 @@ jobs:
             throw "Expected .dev_site_py${{ matrix.blender.py_tag }} directory after fetch_wheels.ps1"
           }
 
-      - name: Run tests, build extension, and verify install
+      - name: Run tests and the model matrix, build extension, and verify install
         shell: pwsh
         run: |
-          ./scripts/run_tests.ps1 -BlenderExe "$env:BLENDER_EXE" -BuildExtension -VerifyInstall
+          ./scripts/run_tests.ps1 -BlenderExe "$env:BLENDER_EXE" -ModelMatrix -BuildExtension -VerifyInstall
 
       - name: Upload built extension artifact
         if: ${{ matrix.blender.version == '5.3.1' }}
