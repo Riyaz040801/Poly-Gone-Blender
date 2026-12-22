@@ -20,6 +20,7 @@ from ._mesh_utils import (
     temporary_object_mode,
 )
 from .attr_transfer import transfer_attributes_bvh
+from .carry_over import has_carry_over_data, plan_carry_over, write_mesh_with_carry_over
 from .remesh_organic import (
     _compute_safe_max_dist,
     _mark_sharp_creases,
@@ -934,8 +935,25 @@ def _run_smooth_reflow(
             work_bm.free()
 
 
-def _commit_candidate_mesh(obj: bpy.types.Object, cand_mesh: bpy.types.Mesh) -> None:
-    """Atomically swap ``obj.data`` to ``cand_mesh``, preserving mesh datablock name."""
+def _commit_candidate_mesh(
+    obj: bpy.types.Object,
+    cand_mesh: bpy.types.Mesh,
+    max_error_pct: float,
+) -> tuple[list[str], list[str]]:
+    """Replace the mesh of ``obj`` with ``cand_mesh``; return ``(refusal reasons, warnings)``."""
+    if has_carry_over_data(obj):
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(cand_mesh)
+            plan = plan_carry_over(obj, bm, max_error_pct)
+            if plan is not None and plan.reasons:
+                return (plan.reasons, plan.warnings)
+            write_mesh_with_carry_over(obj, bm, plan)
+        finally:
+            bm.free()
+        _remove_temp_mesh(cand_mesh)
+        return ([], plan.warnings if plan is not None else [])
+
     with temporary_object_mode(obj):
         ensure_single_user_mesh(obj)
         old_mesh = obj.data
@@ -944,6 +962,7 @@ def _commit_candidate_mesh(obj: bpy.types.Object, cand_mesh: bpy.types.Mesh) -> 
         if old_mesh is not None and old_mesh.users == 0:
             bpy.data.meshes.remove(old_mesh, do_unlink=True)
         cand_mesh.name = target_name
+    return ([], [])
 
 
 def rearrange_mesh_object(
@@ -1179,7 +1198,22 @@ def rearrange_mesh_object(
             )
 
         _emit_progress(progress_cb, 0.90, "Committing rearranged mesh")
-        _commit_candidate_mesh(obj, cand_mesh)
+        reasons, carry_warnings = _commit_candidate_mesh(obj, cand_mesh, cfg.max_deviation_pct)
+        warnings.extend(carry_warnings)
+        if reasons:
+            warnings.append(f"{obj.name} was not changed. {reasons[0]}")
+            return RearrangeReport(
+                object_name=obj.name,
+                mode_used=mode_used,
+                backend_used="NONE",
+                before_metrics=before_metrics,
+                after_metrics=before_metrics,
+                used_backup_ref=use_backup_ref,
+                projected_verts=0,
+                warnings=tuple(warnings),
+                uv_warnings=tuple(uv_warnings),
+                success=False,
+            )
         committed = True
 
         _emit_progress(progress_cb, 1.0, "Done")

@@ -189,6 +189,28 @@ def _build_ref_bvh_and_diag(
     return ref_bvh, diag
 
 
+def _sample_ref_points(
+    backup_obj: bpy.types.Object | None,
+    shift: Vector,
+    scale: float,
+    ref_proxy: Any = None,
+    max_samples: int = 20_000,
+) -> list[list[float]]:
+    """Return reference vertices and triangle centres in the recentered space."""
+    unpacked = _unpack_ref_proxy(ref_proxy, backup_obj)
+    if unpacked is None or len(unpacked[0]) == 0 or len(unpacked[1]) == 0:
+        return []
+    verts, tris = unpacked
+    verts = verts.astype(np.float64, copy=False)
+    half = max(1, max_samples // 2)
+    tris = tris[:: max(1, len(tris) // half)]
+    tris = tris[((tris >= 0) & (tris < len(verts))).all(axis=1)]
+    # Only vertices used by faces: loose points have no surface to lose.
+    points = np.concatenate((verts[np.unique(unpacked[1])[:: max(1, len(verts) // half)]], verts[tris].mean(axis=1)))
+    points = points[np.isfinite(points).all(axis=1)]
+    return ((points - np.array(shift[:], dtype=np.float64)) * float(scale)).tolist()
+
+
 def _cap_and_world_lines(
     verts: np.ndarray,
     edge_pairs: np.ndarray,
@@ -472,17 +494,31 @@ def build_overlay_data(
                 )
                 if ref_bvh is not None and diag > 0.0:
                     safe_max_pct = _safe_heatmap_max_pct(heatmap_max_pct)
-                    vert_colors: dict[int, tuple[float, float, float, float]] = {}
+                    vert_drift = [0.0] * len(bm.verts)
+
+                    def _raise_drift(verts: Any, dist: float | None) -> None:
+                        if dist is None or not math.isfinite(dist):
+                            return
+                        drift_pct = (dist / diag) * 100.0
+                        for v in verts:
+                            vert_drift[v.index] = max(vert_drift[v.index], drift_pct)
+
                     for vert in bm.verts:
-                        _, _, _, dist = ref_bvh.find_nearest(vert.co)
-                        drift_pct = (
-                            (dist / diag) * 100.0
-                            if (dist is not None and math.isfinite(dist))
-                            else 0.0
-                        )
-                        if drift_pct > max_drift_pct:
-                            max_drift_pct = drift_pct
-                        vert_colors[vert.index] = _drift_to_rgba(drift_pct, safe_max_pct)
+                        _raise_drift((vert,), ref_bvh.find_nearest(vert.co)[3])
+                    for face in bm.faces:
+                        if len(face.verts) <= 4:
+                            _raise_drift(face.verts, ref_bvh.find_nearest(face.calc_center_median())[3])
+                    # Look back from the original too, so lost holes and corners show up.
+                    out_bvh = BVHTree.FromBMesh(bm, epsilon=max(1e-9, diag * 1e-6))
+                    for point in _sample_ref_points(backup_obj, shift, scale, ref_proxy):
+                        _, _, face_idx, dist = out_bvh.find_nearest(point)
+                        if face_idx is not None:
+                            _raise_drift(bm.faces[face_idx].verts, dist)
+
+                    max_drift_pct = max(vert_drift, default=0.0)
+                    vert_colors = {
+                        i: _drift_to_rgba(drift, safe_max_pct) for i, drift in enumerate(vert_drift)
+                    }
 
                     non_tris = [f for f in bm.faces if len(f.verts) > 3]
                     if non_tris:

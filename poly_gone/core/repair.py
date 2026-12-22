@@ -202,7 +202,13 @@ def repair_bmesh(bm: bmesh.types.BMesh, config: RepairConfig | None = None) -> R
         # 2. Weld close vertices.
         before_weld = len(bm.verts)
         if before_weld > 0:
-            bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=weld_dist)
+            # Join open edges only: closed parts that touch, or closed lips, must stay separate.
+            open_verts = [v for v in bm.verts if not v.is_manifold or v.is_boundary]
+            if open_verts:
+                bmesh.ops.remove_doubles(bm, verts=open_verts, dist=weld_dist)
+            tiny_edges = [e for e in bm.edges if e.calc_length() <= weld_dist]
+            if tiny_edges:
+                bmesh.ops.dissolve_degenerate(bm, edges=tiny_edges, dist=weld_dist)
         welded_verts = max(0, before_weld - len(bm.verts))
 
         # Re-clean any collapsed faces after welding.

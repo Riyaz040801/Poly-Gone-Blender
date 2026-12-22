@@ -51,6 +51,38 @@ os.replace(tmp_out, out_npz)
 """.strip()
 
 
+# What the user reads while each internal stage runs.
+_PLAIN_STAGES = {
+    "Backup & Repair": "Cleaning up the model",
+    "Occlusion Culling": "Looking for hidden parts",
+    "Classifying & Remeshing": "Building the new faces",
+    "Preparing Coarse Decimate": "Getting the model ready",
+    "Coarse Decimate Pass 1": "Making a lighter copy",
+    "Coarse Decimate Pass 2": "Making a lighter copy",
+    "Coarse QEM Pass 1": "Making a lighter copy",
+    "Coarse QEM Pass 2": "Making a lighter copy",
+    "Reconstructing Coarse BMesh": "Making a lighter copy",
+    "Repair & Occlusion Culling": "Cleaning up the model",
+    "Fine Topology Remesh": "Building the new faces",
+    "Organic Quad Remesh": "Building the new faces",
+    "Solving Clean Quads (QuadLoom)": "Building the new faces",
+    "Committing Mesh": "Checking the result",
+    "Initializing": "Getting ready",
+    "Analyzing topology": "Studying the model",
+    "Dissolving flat panels": "Cleaning flat areas",
+    "Voxelizing and reflowing quads": "Building the new faces",
+    "Trying QuadLoom solver": "Building the new faces",
+    "Trying QuadWild CLI solver": "Building the new faces",
+    "Running QuadriFlow + safe projection": "Building the new faces",
+    "Committing rearranged mesh": "Checking the result",
+}
+
+
+def plain_stage(label: str) -> str:
+    """Return the everyday wording for an internal stage name."""
+    return _PLAIN_STAGES.get(label, label)
+
+
 @dataclass(frozen=True, slots=True)
 class ProgressSnapshot:
     """Immutable point-in-time view of ``ProgressState`` for HUD/UI rendering."""
@@ -66,6 +98,7 @@ class ProgressSnapshot:
     elapsed_sec: float
     cancel_requested: bool
     target_obj_name: str
+    mouse: tuple[int, int] | None = None
 
 
 @dataclass
@@ -82,6 +115,7 @@ class ProgressState:
     started_at: float = 0.0
     cancel_requested: bool = False
     target_obj_name: str = ""
+    mouse: tuple[int, int] | None = None
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
 
     def start(
@@ -138,6 +172,11 @@ class ProgressState:
                 if math.isfinite(val):
                     self.fraction = max(0.0, min(1.0, val))
 
+    def follow_mouse(self, event: bpy.types.Event) -> None:
+        """Remember where the cursor is, in window pixels, so the percentage can follow it."""
+        with self._lock:
+            self.mouse = (int(event.mouse_x), int(event.mouse_y))
+
     def request_cancel(self) -> None:
         """Signal cooperative cancellation and terminate any running QEM subprocesses."""
         with self._lock:
@@ -159,6 +198,7 @@ class ProgressState:
             self.started_at = 0.0
             self.cancel_requested = False
             self.target_obj_name = ""
+            self.mouse = None
 
     def elapsed_sec(self) -> float:
         """Return elapsed wall-clock seconds since ``start()``, or 0.0 when inactive."""
@@ -185,6 +225,7 @@ class ProgressState:
                 elapsed_sec=elapsed,
                 cancel_requested=self.cancel_requested,
                 target_obj_name=self.target_obj_name,
+                mouse=self.mouse,
             )
 
 
@@ -204,6 +245,7 @@ _ACTIVE_JOBS: set[SubprocessWorkerProtocol] = set()
 _HUD_LOCK = threading.RLock()
 _hud_handler: Any = None
 _hud_shader: Any = None
+_badge_handlers: list[tuple[Any, str]] = []
 
 
 def get_progress_state() -> ProgressState:
@@ -833,6 +875,60 @@ def _fit_text(fontid: int, text: str, max_width: float) -> str:
     return text[:lo] + ellipsis
 
 
+def _draw_cursor_badge() -> None:
+    """Draw a turning ring and the percentage beside the cursor, in whichever region it is over."""
+    snap = _PROGRESS_STATE.snapshot()
+    region = getattr(bpy.context, "region", None)
+    if bpy.app.background or not snap.active or snap.mouse is None or region is None:
+        return
+    x, y = snap.mouse[0] - region.x, snap.mouse[1] - region.y
+    if not (0 <= x < region.width and 0 <= y < region.height):
+        return
+
+    import blf
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+
+    global _hud_shader
+    if _hud_shader is None:
+        _hud_shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+
+    scale = max(0.5, min(3.0, float(bpy.context.preferences.system.ui_scale)))
+    text = f"{int(round(snap.fraction * 100.0))}%"
+    blf.size(0, max(12, int(15 * scale)))
+    text_w, _ = blf.dimensions(0, text)
+    height, ring = 28.0 * scale, 8.0 * scale
+    width = 2.0 * ring + text_w + 26.0 * scale
+    # Beside the cursor, flipped to the other side when it would leave the region.
+    x0 = x + 18.0 * scale
+    if x0 + width > region.width:
+        x0 = max(2.0, x - 12.0 * scale - width)
+    y0 = min(max(2.0, y - height - 8.0 * scale), region.height - height - 2.0)
+
+    def fill(points: list[tuple[float, float]], color: tuple[float, float, float, float]) -> None:
+        _hud_shader.bind()
+        _hud_shader.uniform_float("color", color)
+        batch_for_shader(_hud_shader, "TRIS", {"pos": points}).draw(_hud_shader)
+
+    gpu.state.blend_set("ALPHA")
+    try:
+        fill(list(_rect_tris(x0, y0, x0 + width, y0 + height)), (0.09, 0.10, 0.12, 0.94))
+        cx, cy = x0 + 8.0 * scale + ring, y0 + height * 0.5
+        dots = 8
+        lead = int(time.monotonic() * 10.0) % dots
+        size = 1.8 * scale
+        for i in range(dots):
+            angle = -2.0 * math.pi * i / dots
+            px, py = cx + ring * math.cos(angle), cy + ring * math.sin(angle)
+            fade = 0.2 + 0.8 * (1.0 - ((lead - i) % dots) / dots)
+            fill(list(_rect_tris(px - size, py - size, px + size, py + size)), (0.32, 0.72, 1.0, fade))
+        blf.color(0, 1.0, 1.0, 1.0, 1.0)
+        blf.position(0, cx + ring + 8.0 * scale, y0 + 8.5 * scale, 0.0)
+        blf.draw(0, text)
+    finally:
+        gpu.state.blend_set("NONE")
+
+
 def _draw_progress_hud() -> None:
     """SpaceView3D POST_PIXEL draw callback rendering the bottom-center loading card."""
     if bpy.app.background:
@@ -848,6 +944,10 @@ def _draw_progress_hud() -> None:
         return
     rw = int(getattr(region, "width", 0))
     rh = int(getattr(region, "height", 0))
+    # The sidebar is drawn on top of this region, so centre the card in what stays visible.
+    for other in getattr(getattr(context, "area", None), "regions", ()):
+        if other.type == "UI" and region.x < other.x < region.x + rw and other.width > 1:
+            rw = other.x - region.x
     if rw < 80 or rh < 80:
         return
 
@@ -943,24 +1043,24 @@ def _draw_progress_hud() -> None:
         blf.size(fontid, max(10, int(11 * ui_scale)))
         blf.color(fontid, 0.78, 0.84, 0.92, 0.95)
         if snap.stage_total > 1 and snap.stage_index > 0 and snap.stage_label:
-            stage_text = f"Stage {snap.stage_index}/{snap.stage_total}: {snap.stage_label}"
+            stage_text = f"Step {snap.stage_index} of {snap.stage_total}: {plain_stage(snap.stage_label)}"
         elif snap.stage_label:
-            stage_text = snap.stage_label
+            stage_text = plain_stage(snap.stage_label)
         else:
             stage_text = "Working..."
         if snap.detail:
-            stage_text = f"{stage_text} — {snap.detail}"
+            stage_text = f"{stage_text} - {plain_stage(snap.detail)}"
         stage_text = _fit_text(fontid, stage_text, inner_w)
         blf.position(fontid, x0 + pad, y1 - 45.0 * ui_scale, 0.0)
         blf.draw(fontid, stage_text)
 
         blf.size(fontid, max(10, int(10 * ui_scale)))
-        pct_text = f"{int(round(fill_frac * 100.0)):d}%  |  {snap.elapsed_sec:.1f}s"
+        pct_text = f"{int(round(fill_frac * 100.0)):d}%  |  working for {snap.elapsed_sec:.0f} s"
         blf.color(fontid, 0.90, 0.94, 0.98, 0.95)
         blf.position(fontid, x0 + pad, y0 + 9.0 * ui_scale, 0.0)
         blf.draw(fontid, pct_text)
 
-        hint_text = "Cancelling safely..." if snap.cancel_requested else "Press ESC to cancel safely"
+        hint_text = "Stopping..." if snap.cancel_requested else "Press Esc to stop"
         pct_w, _ = blf.dimensions(fontid, pct_text)
         hint_avail = max(0.0, inner_w - pct_w - 12.0 * ui_scale)
         hint_fit = _fit_text(fontid, hint_text, hint_avail)
@@ -994,6 +1094,9 @@ def enable_progress_hud() -> None:
             "WINDOW",
             "POST_PIXEL",
         )
+        for region_type in ("WINDOW", "UI"):
+            handler = bpy.types.SpaceView3D.draw_handler_add(_draw_cursor_badge, (), region_type, "POST_PIXEL")
+            _badge_handlers.append((handler, region_type))
 
 
 def disable_progress_hud() -> None:
@@ -1006,6 +1109,12 @@ def disable_progress_hud() -> None:
             except Exception:
                 pass
             _hud_handler = None
+        while _badge_handlers:
+            handler, region_type = _badge_handlers.pop()
+            try:
+                bpy.types.SpaceView3D.draw_handler_remove(handler, region_type)
+            except Exception:
+                pass
         _hud_shader = None
 
 

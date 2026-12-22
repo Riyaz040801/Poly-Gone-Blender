@@ -6,7 +6,9 @@ import importlib
 import math
 from pathlib import Path
 import sys
+import time
 import unittest
+from unittest import mock
 
 import bmesh
 import bpy
@@ -565,6 +567,7 @@ class TestPolyGonePhase2(unittest.TestCase):
         from poly_gone.core.audit import audit_mesh
         from poly_gone.pipeline.runner import restore_original_object
 
+        self.addCleanup(bpy.context.scene.poly_gone.property_unset, "max_deviation_pct")
         obj_a = _create_bmesh_object("LinkedA", lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=3, radius=1.0))
         obj_b = bpy.data.objects.new("LinkedB", obj_a.data)
         bpy.context.scene.collection.objects.link(obj_b)
@@ -575,6 +578,7 @@ class TestPolyGonePhase2(unittest.TestCase):
         bpy.context.view_layer.objects.active = obj_a
         bpy.context.scene.poly_gone.ui_mode = "ADVANCED"
         bpy.context.scene.poly_gone.target_tris = 80
+        bpy.context.scene.poly_gone.max_deviation_pct = 10.0  # 80 tris cannot follow a sphere closely.
         bpy.context.scene.poly_gone.keep_backup = True
         self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
         self.assertEqual(len(obj_b.data.polygons), 320)
@@ -943,7 +947,7 @@ class TestPolyGonePhase3(unittest.TestCase):
             bpy.context,
             org_obj,
             OptimizePipelineConfig(
-                target_tris=300,
+                target_tris=600,
                 strict_budget=True,
                 engine_mode="ORGANIC",
                 symmetry_x=True,
@@ -956,7 +960,7 @@ class TestPolyGonePhase3(unittest.TestCase):
         self.assertEqual(org_rep.backend_used, "QUADRIFLOW")
         self.assertEqual(org_rep.symmetry_axes, ("X", "Y"))
         self.assertTrue(org_rep.budget.budget_met)
-        self.assertLessEqual(org_rep.final_tris, 300)
+        self.assertLessEqual(org_rep.final_tris, 600)
         self.assertGreaterEqual(org_rep.quad_ratio, 0.85)
 
         # 3. HYBRID_AUTO pipeline on mixed multi-island mesh (subdivided cube + icosphere)
@@ -1293,7 +1297,7 @@ class TestPolyGonePhase4(unittest.TestCase):
         report = run_batch_optimize(
             bpy.context,
             [obj_a, obj_b, real_backup, stray_backup],
-            OptimizePipelineConfig(target_tris=90, strict_budget=True, keep_backup=True),
+            OptimizePipelineConfig(target_tris=90, strict_budget=True, keep_backup=True, max_deviation_pct=10.0),
         )
         self.assertEqual(report.total_objects, 4)
         self.assertEqual(report.succeeded, 2)
@@ -1309,9 +1313,12 @@ class TestPolyGonePhase4(unittest.TestCase):
 
         # Operator round-trip via COLLECTION scope
         settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "ADVANCED"
         settings.batch_scope = "COLLECTION"
         settings.batch_collection = batch_col
         settings.target_tris = 80
+        self.addCleanup(settings.property_unset, "max_deviation_pct")
+        settings.max_deviation_pct = 10.0  # 80 tris cannot follow a sphere closely.
         settings.strict_budget = True
         settings.keep_backup = True
 
@@ -2065,6 +2072,444 @@ class TestPolyGonePhase6(unittest.TestCase):
         self.assertNotIn("quadloom_native", sys.modules)
 
 
+class TestPolyGonePhase7(unittest.TestCase):
+    """Phase 7 simple UI: hidden expert sections, honest result text, plain-English hover texts."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.pkg = importlib.import_module("poly_gone")
+        cls.pkg.register()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.pkg.unregister()
+
+    def setUp(self) -> None:
+        _clear_scene()
+        # Start from default settings, whatever earlier phases left behind.
+        settings = bpy.context.scene.poly_gone
+        for prop in settings.bl_rna.properties:
+            if prop.identifier != "rna_type" and not prop.is_readonly:
+                settings.property_unset(prop.identifier)
+
+    def test_expert_sections_hidden_in_easy_mode(self) -> None:
+        from poly_gone.ui import panels
+
+        sections = [c for c in panels._CLASSES if c is not panels.POLYGONE_PT_main]
+        self.assertEqual(len(sections), 6)
+        settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "SIMPLE"
+        self.assertFalse(any(c.poll(bpy.context) for c in sections))
+        settings.ui_mode = "ADVANCED"
+        self.assertTrue(all(c.poll(bpy.context) for c in sections))
+
+    def test_damaged_shape_is_never_reported_as_good(self) -> None:
+        from poly_gone.ui.panels import _describe_shape_change
+
+        self.assertTrue(_describe_shape_change(0.5)[0])
+        self.assertTrue(_describe_shape_change(2.5)[0])
+        for bad in (2.6, 15.67, 40.0, math.inf, math.nan):
+            ok, text = _describe_shape_change(bad)
+            self.assertFalse(ok)
+            self.assertIn("too much", text)
+
+    def test_hover_texts_exist_and_avoid_jargon(self) -> None:
+        jargon = (
+            "hausdorff", "manifold", "valence", "topolog", "occlu", "dihedral", "coplanar", "quadriflow",
+            "voxel", "decimat", "bisect", "drift", "non-destructive", "pipeline", "lod", "backend",
+        )
+        texts: dict[str, str] = {}
+        for prop in bpy.context.scene.poly_gone.bl_rna.properties:
+            if prop.identifier in {"rna_type", "name"}:
+                continue
+            texts[prop.identifier] = prop.description
+            for item in getattr(prop, "enum_items", ()):
+                texts[f"{prop.identifier}.{item.identifier}"] = item.description
+        for op_name in dir(bpy.ops.poly_gone):
+            texts[op_name] = getattr(bpy.ops.poly_gone, op_name).get_rna_type().description
+        self.assertGreater(len(texts), 80)
+        for key, text in texts.items():
+            self.assertTrue(text.strip(), f"{key} has no hover text")
+            for word in jargon:
+                self.assertNotIn(word, text.lower(), key)
+
+    def _make_bracket(self) -> bpy.types.Object:
+        """Bevelled plate with three round holes and two materials: too small to remesh at 25%."""
+        bpy.ops.mesh.primitive_cube_add(size=1.0)
+        obj = bpy.context.object
+        obj.name = "Bracket"
+        obj.scale = (3.0, 2.0, 0.4)
+        bpy.ops.object.transform_apply(location=True, scale=True)
+
+        def apply_modifier(kind: str, **options: object) -> None:
+            bpy.context.view_layer.objects.active = obj
+            mod = obj.modifiers.new("m", kind)
+            for key, value in options.items():
+                setattr(mod, key, value)
+            bpy.ops.object.modifier_apply(modifier="m")
+
+        apply_modifier("BEVEL", width=0.04, segments=3)
+        for x in (-1.0, 0.0, 1.0):
+            bpy.ops.mesh.primitive_cylinder_add(vertices=48, radius=0.25, depth=2.0, location=(x, 0.0, 0.0))
+            cutter = bpy.context.object
+            apply_modifier("BOOLEAN", object=cutter, operation="DIFFERENCE")
+            bpy.data.objects.remove(cutter)
+        apply_modifier("TRIANGULATE")
+        for name in ("BracketA", "BracketB"):
+            obj.data.materials.append(bpy.data.materials.new(name))
+        for poly in obj.data.polygons:
+            poly.material_index = int(poly.center.x > 0.0)
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        return obj
+
+    def test_damaged_result_leaves_model_untouched(self) -> None:
+        obj = self._make_bracket()
+        before = [tuple(v.co) for v in obj.data.vertices]
+        settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "SIMPLE"
+        settings.engine_mode = "HYBRID_AUTO"
+        settings.quality_level = "MEDIUM"
+        for goal in ("CLEAN_QUADS", "KEEP_FLAT"):
+            settings.topology_goal = goal
+            self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
+            opt = bpy.context.scene.poly_gone_opt
+            self.assertLessEqual(opt.max_error_pct, 2.5)
+            self.assertTrue(opt.kept_original, goal)
+            self.assertTrue(opt.keep_reason)
+            self.assertEqual([tuple(v.co) for v in obj.data.vertices], before)
+            # Nothing changed, so there must be nothing to restore.
+            self.assertFalse(bpy.ops.poly_gone.restore_backup.poll())
+        # A goal this model can reach still works and clears the message.
+        settings.topology_goal = "ULTRA_LOW"
+        self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
+        self.assertFalse(opt.kept_original)
+        self.assertLess(opt.final_tris, opt.initial_tris)
+        self.assertEqual({p.material_index for p in obj.data.polygons}, {0, 1})
+
+    def test_optimize_never_adds_triangles(self) -> None:
+        obj = _create_bmesh_object(
+            "SmallSphere", lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=3, radius=1.0)
+        )
+        bpy.context.view_layer.objects.active = obj
+        settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "SIMPLE"
+        settings.engine_mode = "HYBRID_AUTO"
+        settings.topology_goal = "CLEAN_QUADS"
+        settings.quality_level = "MEDIUM"
+        self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
+        self.assertLessEqual(sum(len(p.vertices) - 2 for p in obj.data.polygons), 320)
+
+    def test_result_gate_refuses_each_kind_of_damage(self) -> None:
+        from poly_gone.core.result_gate import evaluate_result
+
+        def two_parts(bm: bmesh.types.BMesh) -> None:
+            bmesh.ops.create_grid(bm, x_segments=20, y_segments=20, size=2.0)
+            bmesh.ops.create_icosphere(bm, subdivisions=2, radius=0.05, matrix=Matrix.Translation((0.0, 0.0, 0.08)))
+
+        ref = bmesh.new()
+        two_parts(ref)
+
+        def check(edit: object) -> str:
+            out = ref.copy()
+            edit(out)
+            verdict = evaluate_result(ref, out)
+            out.free()
+            self.assertEqual(verdict.ok, not verdict.reasons)
+            return "; ".join(verdict.reasons)
+
+        def delete(bm: bmesh.types.BMesh, test: object) -> None:
+            bmesh.ops.delete(bm, geom=[f for f in bm.faces if test(f.calc_center_median())], context="FACES")
+
+        def cap(bm: bmesh.types.BMesh) -> None:
+            bmesh.ops.holes_fill(bm, edges=[e for e in bm.edges if e.is_boundary], sides=0)
+
+        def fin(bm: bmesh.types.BMesh) -> None:
+            edge = next(e for e in bm.edges if len(e.link_faces) == 2)
+            bm.faces.new((*edge.verts, bm.verts.new((0.0, 0.0, 0.05))))
+
+        def twist(bm: bmesh.types.BMesh) -> None:
+            for face in [f for f in bm.faces if len(f.verts) == 4][::47]:
+                a, b = face.verts[0], face.verts[1]
+                a.co, b.co = b.co.copy(), a.co.copy()
+
+        def straight_corner(bm: bmesh.types.BMesh) -> None:
+            for vert in [v for v in bm.verts if len(v.link_faces) == 4 and v.co.z == 0.0][::5]:
+                vert.co = (vert.link_edges[0].other_vert(vert).co + vert.co) * 0.5
+
+        try:
+            self.assertEqual(check(lambda bm: None), "")
+            self.assertEqual(check(straight_corner), "")
+            self.assertIn("lose 1 separate part", check(lambda bm: delete(bm, lambda c: c.z > 0.01)))
+            self.assertIn("close 1 opening", check(cap))
+            self.assertIn("broken edges", check(fin))
+            self.assertIn("fold", check(twist))
+            self.assertIn("Shape would change", check(lambda bm: delete(bm, lambda c: c.x > 1.0 and c.z < 0.01)))
+            self.assertIn("Nothing would be left", check(lambda bm: bm.clear()))
+        finally:
+            ref.free()
+
+    def test_materials_survive_attribute_transfer(self) -> None:
+        from poly_gone.core.attr_transfer import transfer_attributes_bvh_from_bmesh
+
+        src, dst = bmesh.new(), bmesh.new()
+        try:
+            bmesh.ops.create_grid(src, x_segments=12, y_segments=12, size=1.0)
+            bmesh.ops.create_grid(dst, x_segments=6, y_segments=6, size=1.0)
+            for face in src.faces:
+                face.material_index = 2 if face.calc_center_median().x > 0.0 else 0
+            transfer_attributes_bvh_from_bmesh(src, dst)
+            for face in dst.faces:
+                self.assertEqual(face.material_index, 2 if face.calc_center_median().x > 0.0 else 0)
+        finally:
+            src.free()
+            dst.free()
+
+    def test_check_view_shows_missing_surface(self) -> None:
+        from poly_gone.pipeline.runner import backup_original_object
+        from poly_gone.ui.overlay import build_overlay_data
+
+        obj = _create_bmesh_object(
+            "HalfLost", lambda bm: bmesh.ops.create_grid(bm, x_segments=20, y_segments=20, size=1.0)
+        )
+        backup_original_object(bpy.context, obj)
+        self.assertLess(build_overlay_data(obj).max_drift_pct, 0.01)
+        bm = bmesh.new()
+        bm.from_mesh(obj.data)
+        bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.calc_center_median().x > 0.0], context="FACES")
+        bm.to_mesh(obj.data)
+        bm.free()
+        # Everything left sits exactly on the original; only looking back reveals the lost half.
+        self.assertGreater(build_overlay_data(obj).max_drift_pct, 30.0)
+
+    def _make_rigged_ball(self) -> bpy.types.Object:
+        """Ball bent by two bones, with a driven shape key, two colour layers, and a seam ring."""
+        obj = _create_bmesh_object(
+            "Rigged", lambda bm: bmesh.ops.create_uvsphere(bm, u_segments=64, v_segments=48, radius=1.0)
+        )
+        mesh = obj.data
+        rig_data = bpy.data.armatures.new("Rig")
+        rig = bpy.data.objects.new("Rig", rig_data)
+        bpy.context.scene.collection.objects.link(rig)
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        for name, x in (("L", -0.5), ("R", 0.5)):
+            bone = rig_data.edit_bones.new(name)
+            bone.head, bone.tail = (x, 0.0, 0.0), (x, 0.0, 1.0)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        left, right = obj.vertex_groups.new(name="L"), obj.vertex_groups.new(name="R")
+        for vert in mesh.vertices:
+            share = min(1.0, max(0.0, vert.co.x + 0.5))
+            left.add([vert.index], 1.0 - share, "REPLACE")
+            right.add([vert.index], share, "REPLACE")
+        obj.modifiers.new("Rig", "ARMATURE").object = rig
+        obj.shape_key_add(name="Basis")
+        key = obj.shape_key_add(name="Puff")
+        for vert, point in zip(mesh.vertices, key.data):
+            point.co.z = vert.co.z + 0.3 * max(0.0, vert.co.z) ** 2
+        key.driver_add("value").driver.expression = "0.5"
+        for name, kind, domain in (("Tint", "FLOAT_COLOR", "POINT"), ("Paint", "BYTE_COLOR", "CORNER")):
+            layer = mesh.color_attributes.new(name=name, type=kind, domain=domain)
+            for i, item in enumerate(layer.data):
+                vert = i if domain == "POINT" else mesh.loops[i].vertex_index
+                item.color = (mesh.vertices[vert].co.x * 0.5 + 0.5, 0.2, 0.2, 1.0)
+        for edge in mesh.edges:
+            edge.use_seam = all(abs(mesh.vertices[v].co.z) < 1e-4 for v in edge.vertices)
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "SIMPLE"
+        settings.engine_mode = "ORGANIC"
+        settings.quality_level = "MEDIUM"
+        return obj
+
+    def test_rig_data_survives_every_goal_and_rebuild(self) -> None:
+        for goal in ("CLEAN_QUADS", "KEEP_FLAT", "ULTRA_LOW", "REBUILD"):
+            with self.subTest(goal=goal):
+                _clear_scene()
+                obj = self._make_rigged_ball()
+                before = len(obj.data.vertices)
+                if goal == "REBUILD":
+                    self.assertEqual(bpy.ops.poly_gone.rearrange_topo(), {"FINISHED"})
+                else:
+                    bpy.context.scene.poly_gone.topology_goal = goal
+                    self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
+                    self.assertFalse(bpy.context.scene.poly_gone_opt.kept_original)
+                mesh = obj.data
+                self.assertNotEqual(len(mesh.vertices), before)
+
+                self.assertEqual([g.name for g in obj.vertex_groups], ["L", "R"])
+                for vert in mesh.vertices:
+                    weights = {g.group: g.weight for g in vert.groups}
+                    self.assertAlmostEqual(sum(weights.values()), 1.0, delta=0.01)
+                    self.assertAlmostEqual(weights.get(1, 0.0), min(1.0, max(0.0, vert.co.x + 0.5)), delta=0.05)
+
+                keys = mesh.shape_keys
+                self.assertEqual([k.name for k in keys.key_blocks], ["Basis", "Puff"])
+                self.assertEqual(len(keys.animation_data.drivers), 1)
+                for vert, point in zip(mesh.vertices, keys.key_blocks["Puff"].data):
+                    self.assertAlmostEqual(point.co.z - vert.co.z, 0.3 * max(0.0, vert.co.z) ** 2, delta=0.02)
+
+                for name, kind, domain in (("Tint", "FLOAT_COLOR", "POINT"), ("Paint", "BYTE_COLOR", "CORNER")):
+                    layer = mesh.color_attributes[name]
+                    self.assertEqual((layer.data_type, layer.domain), (kind, domain))
+                    for i, item in enumerate(layer.data):
+                        vert = i if domain == "POINT" else mesh.loops[i].vertex_index
+                        self.assertAlmostEqual(item.color[0], mesh.vertices[vert].co.x * 0.5 + 0.5, delta=0.05)
+                seam = [e for e in mesh.edges if e.use_seam]
+                self.assertGreater(len(seam), 8)
+                self.assertTrue(all(abs(mesh.vertices[v].co.z) < 0.25 for e in seam for v in e.vertices))
+
+    def test_rig_that_cannot_be_kept_is_refused(self) -> None:
+        obj = self._make_rigged_ball()
+        # Neighbouring points follow different bones, so fewer points cannot pose the same way.
+        for vert in obj.data.vertices:
+            for group in obj.vertex_groups:
+                group.add([vert.index], float(vert.index % 2 == group.index), "REPLACE")
+        before = [tuple(v.co) for v in obj.data.vertices]
+        bpy.context.scene.poly_gone.topology_goal = "ULTRA_LOW"
+        self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
+        opt = bpy.context.scene.poly_gone_opt
+        self.assertTrue(opt.kept_original)
+        self.assertIn("Bone weights would change", opt.keep_reason)
+        self.assertEqual([tuple(v.co) for v in obj.data.vertices], before)
+
+        # The same groups without bones are only a selection, so they warn instead of blocking.
+        obj.modifiers.clear()
+        self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
+        self.assertFalse(opt.kept_original)
+        self.assertIn("Vertex groups changed", opt.warnings_text)
+
+    def _run_background(self, session: object, timeout: float = 120.0) -> str:
+        deadline = time.monotonic() + timeout
+        last = 0.0
+        while True:
+            status = session.step()
+            self.assertGreaterEqual(session.fraction, last)
+            last = session.fraction
+            if status != "running":
+                return status
+            if time.monotonic() > deadline:
+                session.abort()
+                self.fail("Background job did not finish in time")
+            time.sleep(0.02)
+
+    def test_background_job_keeps_rig_materials_and_backup(self) -> None:
+        background = importlib.import_module("poly_gone.pipeline.background")
+        presets = importlib.import_module("poly_gone.pipeline.presets")
+        obj = self._make_rigged_ball()
+        for name in ("Red", "Blue"):
+            obj.data.materials.append(bpy.data.materials.new(name))
+        for poly in obj.data.polygons:
+            poly.material_index = int(poly.center.x > 0.0)
+        before = len(obj.data.polygons)
+        settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "SIMPLE"
+        settings.topology_goal = "CLEAN_QUADS"
+        cfg = presets.build_pipeline_config_from_settings(settings, source_tris=before * 2)
+        session = background.BackgroundSession(bpy.context, obj, cfg)
+        self.assertEqual(self._run_background(session), "finished", session.error)
+        self.assertFalse(session.uses_fallback)
+        self.assertFalse(session.report.kept_original)
+        self.assertLess(len(obj.data.polygons), before)
+        self.assertEqual([m.name for m in obj.data.materials], ["Red", "Blue"])
+        self.assertEqual({p.material_index for p in obj.data.polygons}, {0, 1})
+        self.assertTrue(all(v.groups for v in obj.data.vertices))
+        puff = obj.data.shape_keys.key_blocks["Puff"]
+        self.assertGreater(max((k.co - v.co).length for k, v in zip(puff.data, obj.data.vertices)), 0.1)
+        self.assertEqual(len(obj.data.shape_keys.animation_data.drivers), 1)
+        runner = importlib.import_module("poly_gone.pipeline.runner")
+        self.assertEqual(len(runner._get_owned_backup(obj).data.polygons), before)
+        self.assertFalse([o for o in bpy.data.objects if o.name.startswith("_PolyGone")])
+
+    def test_background_job_stops_or_yields_to_user_edits(self) -> None:
+        background = importlib.import_module("poly_gone.pipeline.background")
+        presets = importlib.import_module("poly_gone.pipeline.presets")
+        settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "SIMPLE"
+        settings.topology_goal = "ULTRA_LOW"
+        for edit in (False, True):
+            with self.subTest(edit=edit):
+                _clear_scene()
+                bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=48)
+                obj = bpy.context.object
+                before = len(obj.data.polygons)
+                cfg = presets.build_pipeline_config_from_settings(settings, source_tris=before * 2)
+                session = background.BackgroundSession(bpy.context, obj, cfg)
+                self.assertEqual(session.step(), "running")
+                folder, proc = session._folder, session._proc
+                if edit:
+                    obj.data.vertices[0].co.z += 0.25
+                    self.assertEqual(self._run_background(session), "error")
+                    self.assertIn("edited", session.error)
+                else:
+                    session.abort()
+                self.assertIsNotNone(proc.poll())
+                self.assertFalse(folder.exists())
+                self.assertEqual(len(obj.data.polygons), before)
+                self.assertEqual(len(bpy.data.objects), 1)
+
+    def test_background_job_falls_back_when_no_helper_can_start(self) -> None:
+        background = importlib.import_module("poly_gone.pipeline.background")
+        presets = importlib.import_module("poly_gone.pipeline.presets")
+        settings = bpy.context.scene.poly_gone
+        settings.ui_mode = "SIMPLE"
+        settings.topology_goal = "ULTRA_LOW"
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=24)
+        obj = bpy.context.object
+        cfg = presets.build_pipeline_config_from_settings(settings, source_tris=1472)
+        session = background.BackgroundSession(bpy.context, obj, cfg)
+        with mock.patch.object(background.subprocess, "Popen", side_effect=OSError("blocked")):
+            self.assertEqual(session.step(), "running")
+        self.assertTrue(session.uses_fallback)
+        self.assertEqual(self._run_background(session), "finished", session.error)
+        self.assertIsNotNone(session.report)
+
+    def test_weights_do_not_jump_between_closed_lips(self) -> None:
+        from poly_gone.core.carry_over import plan_carry_over
+
+        def lips(bm: bmesh.types.BMesh) -> None:
+            for z in (0.5, -0.5):
+                bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((0.0, 0.0, z)))
+
+        obj = _create_bmesh_object("Lips", lips)
+        upper = obj.vertex_groups.new(name="Upper")
+        upper.add(range(8), 1.0, "REPLACE")
+        bm = bmesh.new()
+        try:
+            lips(bm)
+            bm.verts.ensure_lookup_table()
+            bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=3, use_grid_fill=True)
+            plan = plan_carry_over(obj, bm, 2.5)
+            for vert, weights in zip(bm.verts, plan.weights):
+                inside = vert.normal.z  # On the touching faces the normal tells the lips apart.
+                if abs(vert.co.z) < 1e-6:
+                    self.assertAlmostEqual(weights.get(0, 0.0), 1.0 if inside < 0.0 else 0.0, delta=0.01)
+        finally:
+            bm.free()
+
+    def test_repair_joins_open_edges_but_not_touching_parts(self) -> None:
+        from poly_gone.core._mesh_utils import collect_face_islands
+        from poly_gone.core.repair import repair_bmesh
+
+        bm = bmesh.new()
+        try:
+            for x in (-0.5, 0.5):
+                bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((x, 0.0, 0.0)))
+            repair_bmesh(bm)
+            self.assertEqual((len(bm.verts), len(collect_face_islands(bm))), (16, 2))
+
+            bm.clear()
+            bmesh.ops.create_icosphere(bm, subdivisions=2, radius=1.0)
+            whole = len(bm.verts)
+            bmesh.ops.split_edges(bm, edges=bm.edges[:])  # Loose triangles, as STL files store them.
+            repair_bmesh(bm)
+            self.assertEqual((len(bm.verts), len(collect_face_islands(bm))), (whole, 1))
+        finally:
+            bm.free()
+
+
 def main() -> None:
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite(
@@ -2075,6 +2520,7 @@ def main() -> None:
             loader.loadTestsFromTestCase(TestPolyGonePhase4),
             loader.loadTestsFromTestCase(TestPolyGonePhase5),
             loader.loadTestsFromTestCase(TestPolyGonePhase6),
+            loader.loadTestsFromTestCase(TestPolyGonePhase7),
         ]
     )
     result = unittest.TextTestRunner(verbosity=2).run(suite)

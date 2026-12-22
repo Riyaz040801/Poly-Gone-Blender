@@ -33,13 +33,14 @@ from ..core.budget import (
     BudgetConfig,
     BudgetResult,
     DeviationMetrics,
-    compute_deviation_metrics,
     enforce_triangle_budget,
 )
+from ..core.carry_over import plan_carry_over, write_mesh_with_carry_over
 from ..core.classify import ClassifyConfig, MeshZoneClassification, classify_bmesh
 from ..core.occlusion import OcclusionConfig, OcclusionReport, cull_occluded_bmesh
 from ..core.remesh_hardsurface import HardSurfaceConfig, remesh_hardsurface_bmesh
 from ..core.repair import RepairConfig, RepairReport, repair_bmesh
+from ..core.result_gate import DEFAULT_MAX_ERROR_PCT, ResultVerdict, evaluate_result
 from ..core.simplify import decimate_collapse_bmesh
 from ..core.symmetry import (
     SymmetryConfig,
@@ -158,6 +159,8 @@ class OptimizePipelineReport:
     sliver_ratio: float = 0.0
     folded_quad_count: int = 0
     ngon_count: int = 0
+    kept_original: bool = False
+    keep_reason: str = ""
 
 
 def _get_obj_prop(obj: Any, key: str, default: Any = None) -> Any:
@@ -1254,6 +1257,25 @@ def _run_delimited_decimate_modifier_on_bmesh(
             pass
 
 
+def _max_allowed_error_pct(cfg: OptimizePipelineConfig) -> float:
+    return max(float(cfg.max_deviation_pct), DEFAULT_MAX_ERROR_PCT)
+
+
+def _check_candidate(
+    solver: str,
+    target_quads: int,
+    ref_bm: bmesh.types.BMesh,
+    cand_bm: bmesh.types.BMesh,
+    cfg: OptimizePipelineConfig,
+    warnings: list[str],
+) -> bool:
+    """Run the shared quality gate on one solver candidate, recording why it was refused."""
+    verdict = evaluate_result(ref_bm, cand_bm, _max_allowed_error_pct(cfg), target_quads * 2)
+    if not verdict.ok:
+        warnings.append(f"{solver} result not used: " + "; ".join(verdict.reasons))
+    return verdict.ok
+
+
 def _start_quadloom_job_for_bmesh(
     bm: bmesh.types.BMesh,
     materials: Any,
@@ -1376,6 +1398,10 @@ def _evaluate_and_apply_quadloom_result(
             cand_bm.free()
             cand_bm = None
             return (None, warnings)
+        if not _check_candidate("QuadLoom", target_quads, ref_bm, cand_bm, cfg, warnings):
+            cand_bm.free()
+            cand_bm = None
+            return (None, warnings)
 
         return (cand_bm, warnings)
     except Exception as exc:
@@ -1407,14 +1433,12 @@ def _run_hs_clean_quads_fallback(
         try:
             ok_qw, qw_reason = _try_quadwild_backend(work_bm, exe_raw)
             if ok_qw and work_bm.faces:
-                bnd_after = sum(1 for e in work_bm.edges if len(e.link_faces) == 1)
-                if not (bnd_before > 0 and bnd_after == 0):
-                    safe_project_bmesh_to_ref(work_bm, ref_bm)
+                safe_project_bmesh_to_ref(work_bm, ref_bm)
+                if _check_candidate("QuadWild", target_quads, ref_bm, work_bm, cfg, warnings):
                     warnings.extend(transfer_attributes_bvh_from_bmesh(ref_bm, work_bm))
                     bm.clear()
                     _append_bmesh(bm, work_bm)
                     return ("QUADWILD", warnings)
-                warnings.append("QuadWild capped open boundary; falling back to QuadriFlow.")
             elif qw_reason:
                 warnings.append(qw_reason)
         finally:
@@ -1438,14 +1462,12 @@ def _run_hs_clean_quads_fallback(
         if qf_reason:
             warnings.append(qf_reason)
         if backend_name and work_bm.faces:
-            bnd_after = sum(1 for e in work_bm.edges if len(e.link_faces) == 1)
-            if not (bnd_before > 0 and bnd_after == 0):
-                safe_project_bmesh_to_ref(work_bm, ref_bm)
+            safe_project_bmesh_to_ref(work_bm, ref_bm)
+            if _check_candidate("QuadriFlow", target_quads, ref_bm, work_bm, cfg, warnings):
                 warnings.extend(transfer_attributes_bvh_from_bmesh(ref_bm, work_bm))
                 bm.clear()
                 _append_bmesh(bm, work_bm)
                 return (backend_name, warnings)
-            warnings.append("QuadriFlow capped open boundary; keeping decimate fallback.")
     finally:
         work_bm.free()
 
@@ -1489,14 +1511,12 @@ def _run_organic_clean_quads_sync(
             if qf_reason:
                 warnings.append(qf_reason)
             if backend_name and work_bm.faces:
-                bnd_after = sum(1 for e in work_bm.edges if len(e.link_faces) == 1)
-                if not (bnd_before > 0 and bnd_after == 0):
-                    safe_project_bmesh_to_ref(work_bm, ref_bm)
+                safe_project_bmesh_to_ref(work_bm, ref_bm)
+                if _check_candidate("QuadriFlow", target_quads, ref_bm, work_bm, cfg, warnings):
                     warnings.extend(transfer_attributes_bvh_from_bmesh(ref_bm, work_bm))
                     bm.clear()
                     _append_bmesh(bm, work_bm)
                     return (backend_name, warnings)
-                warnings.append("QuadriFlow capped open boundary; trying QuadLoom fallback.")
         finally:
             work_bm.free()
 
@@ -1670,6 +1690,7 @@ class OptimizePipelineSession:
         self._sym_axes: tuple[str, ...] = ()
         self._post_budget: BudgetResult | None = None
         self._deviation: DeviationMetrics = DeviationMetrics(0.0, 0.0, 0.0)
+        self._keep_reason: str = ""
         self._proxy_ref_tris: int = 0
         self._coarse_funnel_used: bool = False
 
@@ -1828,6 +1849,10 @@ class OptimizePipelineSession:
             return
         self._aborted = True
         self._cleanup_temp_resources()
+        self._discard_fresh_backup()
+
+    def _discard_fresh_backup(self) -> None:
+        """Remove the backup made by this run when the mesh was not changed."""
         if self.created_backup_for_cancel and self._object_alive():
             fresh_backup = _get_owned_backup(self.obj)
             if fresh_backup is not None:
@@ -1844,23 +1869,54 @@ class OptimizePipelineSession:
 
     def _run_repair_and_cull(self) -> None:
         assert self._bm is not None
+        self._repair_rep, self._occlusion_rep = self._repair_and_cull_bmesh(self._bm)
+        if self._pre_remesh_bm is not None:
+            # The reference must match, or healed holes and culled parts look like solver damage.
+            self._repair_and_cull_bmesh(self._pre_remesh_bm)
+        self._pre_remesh_tris = count_bmesh_tris(self._bm)
+
+    def _repair_and_cull_bmesh(
+        self,
+        bm: bmesh.types.BMesh,
+    ) -> tuple[RepairReport | None, OcclusionReport | None]:
+        repair_rep: RepairReport | None = None
+        occlusion_rep: OcclusionReport | None = None
         if self.cfg.heal_non_manifold:
-            self._repair_rep = repair_bmesh(
-                self._bm,
+            repair_rep = repair_bmesh(
+                bm,
                 RepairConfig(
                     force_watertight=self.cfg.force_watertight,
                     skip_open_cut_fill=self.open_cut,
                 ),
             )
         if self.cfg.cull_internals:
-            self._occlusion_rep = cull_occluded_bmesh(
-                self._bm,
+            occlusion_rep = cull_occluded_bmesh(
+                bm,
                 OcclusionConfig(
                     cull_interior_faces=self.cfg.cull_interior_faces,
                     skip_if_open_cut=self.open_cut,
                 ),
             )
-        self._pre_remesh_tris = count_bmesh_tris(self._bm)
+        return (repair_rep, occlusion_rep)
+
+    def _measure_and_gate(self) -> None:
+        """Final check on the assembled result, then release the reference mesh."""
+        assert self._bm is not None
+        assert self._pre_remesh_bm is not None
+        verdict: ResultVerdict = evaluate_result(
+            self._pre_remesh_bm, self._bm, _max_allowed_error_pct(self.cfg), self.safe_target
+        )
+        self._deviation = verdict.deviation
+        solvers = {name for name in self._backend_used.split("+") if name}
+        if not verdict.ok:
+            self._keep_reason = verdict.reasons[0]
+        elif self.topology_goal != "LEGACY" and not solvers - {"NONE"}:
+            refused = [w.split(": ", 1)[1] for w in self._warnings if " result not used: " in w]
+            self._keep_reason = refused[-1].split("; ")[0] if refused else "No clean result was found"
+        elif self.topology_goal != "LEGACY" and "NONE" in solvers:
+            self._warnings.append("Some parts were left as they were because no clean result was found.")
+        self._pre_remesh_bm.free()
+        self._pre_remesh_bm = None
 
     def _finalize_pending_quadloom_job(self) -> bool:
         """Poll ``self.active_quadloom_job``; return True if still running, False once resolved."""
@@ -1914,9 +1970,7 @@ class OptimizePipelineSession:
             self._warnings.extend(fb_warnings)
             self._backend_used = fb_backend or "NONE"
 
-        self._deviation = compute_deviation_metrics(self._pre_remesh_bm, self._bm)
-        self._pre_remesh_bm.free()
-        self._pre_remesh_bm = None
+        self._measure_and_gate()
         return False
 
     def _run_goal_driven_remesh_and_deviation(self) -> bool:
@@ -1952,9 +2006,7 @@ class OptimizePipelineSession:
                     delimit_seams=True,
                 )
             self._backend_used = "DECIMATE_COLLAPSE" if ok else "NONE"
-            self._deviation = compute_deviation_metrics(self._pre_remesh_bm, self._bm)
-            self._pre_remesh_bm.free()
-            self._pre_remesh_bm = None
+            self._measure_and_gate()
             return False
 
         if self.topology_goal == "KEEP_FLAT":
@@ -2044,9 +2096,7 @@ class OptimizePipelineSession:
                         flat_bm.free()
                         curved_bm.free()
 
-            self._deviation = compute_deviation_metrics(self._pre_remesh_bm, self._bm)
-            self._pre_remesh_bm.free()
-            self._pre_remesh_bm = None
+            self._measure_and_gate()
             return False
 
         # CLEAN_QUADS goal cascade.
@@ -2073,9 +2123,7 @@ class OptimizePipelineSession:
             )
             self._warnings.extend(fb_warnings)
             self._backend_used = fb_backend or "NONE"
-            self._deviation = compute_deviation_metrics(self._pre_remesh_bm, self._bm)
-            self._pre_remesh_bm.free()
-            self._pre_remesh_bm = None
+            self._measure_and_gate()
             return False
 
         if self.mode == "ORGANIC":
@@ -2085,9 +2133,7 @@ class OptimizePipelineSession:
             )
             self._warnings.extend(org_warnings)
             self._backend_used = backend
-            self._deviation = compute_deviation_metrics(self._pre_remesh_bm, self._bm)
-            self._pre_remesh_bm.free()
-            self._pre_remesh_bm = None
+            self._measure_and_gate()
             return False
 
         # HYBRID_AUTO / AUTO: area-weighted per-island classify_bmesh() routing.
@@ -2153,9 +2199,7 @@ class OptimizePipelineSession:
             self._warnings.extend(w_list)
             self._backend_used = backend
 
-        self._deviation = compute_deviation_metrics(self._pre_remesh_bm, self._bm)
-        self._pre_remesh_bm.free()
-        self._pre_remesh_bm = None
+        self._measure_and_gate()
         return False
 
     def _run_fine_remesh_and_deviation(self) -> bool:
@@ -2231,19 +2275,75 @@ class OptimizePipelineSession:
                             self._bm, self.cfg, self.safe_target
                         )
 
-            self._deviation = compute_deviation_metrics(self._pre_remesh_bm, self._bm)
+            self._measure_and_gate()
             return False
         finally:
             if self._pre_remesh_bm is not None:
                 self._pre_remesh_bm.free()
                 self._pre_remesh_bm = None
 
+    def _build_kept_original_report(self) -> None:
+        """Leave the user's mesh exactly as it was and explain why."""
+        self._discard_fresh_backup()
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(self.obj.data)
+            topo = measure_bmesh_topology(bm, max_error_pct=0.0)
+        finally:
+            bm.free()
+        self.report = OptimizePipelineReport(
+            object_name=self.obj.name,
+            initial_tris=self.initial_tris,
+            final_tris=self.initial_tris,
+            repair=None,
+            occlusion=None,
+            budget=BudgetResult(
+                initial_tris=self.initial_tris,
+                final_tris=self.initial_tris,
+                target_tris=self.safe_target,
+                budget_met=(self.initial_tris <= self.safe_target),
+                passes_run=0,
+                features_relaxed=False,
+                deviation=DeviationMetrics(0.0, 0.0, 0.0),
+            ),
+            engine_used=self._engine_used,
+            backend_used="KEPT_ORIGINAL",
+            quad_faces=topo.quad_count,
+            quad_ratio=topo.quad_ratio,
+            classification=self._classification,
+            proxy_ref_tris=self._proxy_ref_tris,
+            coarse_funnel_used=self._coarse_funnel_used,
+            warnings=(
+                f"{self.obj.name} was not changed. {self._keep_reason}",
+                *self._warnings,
+            ),
+            topology_goal=self.topology_goal,
+            val4_ratio=topo.val4_ratio,
+            pole_6p=topo.pole_6p,
+            pole_6p_ratio=topo.pole_6p_ratio,
+            sliver_ratio=topo.sliver_ratio,
+            folded_quad_count=topo.folded_quad_count,
+            ngon_count=topo.ngon_count,
+            kept_original=True,
+            keep_reason=self._keep_reason,
+        )
+        self._cleanup_temp_resources()
+        self._finished = True
+
     def _commit_and_build_report(self) -> None:
         assert self._bm is not None
-        with temporary_object_mode(self.obj):
-            ensure_single_user_mesh(self.obj)
-            self._bm.to_mesh(self.obj.data)
-            self.obj.data.update()
+        if not self._bm.faces and self.initial_tris > 0 and not self._keep_reason:
+            self._keep_reason = "Nothing would be left"
+        carry_plan = None
+        if not self._keep_reason:
+            carry_plan = plan_carry_over(self.obj, self._bm, _max_allowed_error_pct(self.cfg))
+            if carry_plan is not None:
+                self._warnings.extend(carry_plan.warnings)
+                self._keep_reason = carry_plan.reasons[0] if carry_plan.reasons else ""
+        if self._keep_reason:
+            self._build_kept_original_report()
+            return
+        write_mesh_with_carry_over(self.obj, self._bm, carry_plan)
 
         final_tris = count_bmesh_tris(self._bm)
         face_count = len(self._bm.faces)

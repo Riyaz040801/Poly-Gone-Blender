@@ -673,6 +673,11 @@ def transfer_attributes_bvh_from_bmesh(
     try:
         src_bm.to_mesh(tmp_src)
         dst_bm.to_mesh(tmp_dst)
+        # A BMesh has no material slots, and indices without a slot are clamped to 0.
+        slot_count = 1 + max((f.material_index for f in src_bm.faces), default=0)
+        for tmp in (tmp_src, tmp_dst):
+            for _ in range(slot_count):
+                tmp.materials.append(None)
         tmp_src.update()
         tmp_dst.update()
         warnings = transfer_attributes_bvh(

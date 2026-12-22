@@ -165,7 +165,7 @@ PRESETS: dict[str, PresetProfile] = {
     "GAME_ASSET": PresetProfile(
         preset_id="GAME_ASSET",
         name="Game Asset",
-        description="Structure-preserving triangle reduction with crease and hole locks",
+        description="Fewer triangles while keeping sharp edges and holes",
         engine_mode="HYBRID_AUTO",
         strict_budget=False,
         cull_internals=True,
@@ -182,7 +182,7 @@ PRESETS: dict[str, PresetProfile] = {
     "GAME_LOW": PresetProfile(
         preset_id="GAME_LOW",
         name="Game Low-Poly",
-        description="LOD-ready reduction targeting 25% ratio while preserving silhouettes",
+        description="A lighter copy for distant views. Keeps about 25% and the outline",
         engine_mode="HYBRID_AUTO",
         strict_budget=False,
         cull_internals=True,
@@ -201,7 +201,7 @@ PRESETS: dict[str, PresetProfile] = {
     "UNITY_UNREAL_EXPORT": PresetProfile(
         preset_id="UNITY_UNREAL_EXPORT",
         name="Unity / Unreal Export",
-        description="Real-time engine export preserving UVs, materials, and sharp edges",
+        description="For game engines. Aims to keep UVs, materials and sharp edges",
         engine_mode="HYBRID_AUTO",
         strict_budget=False,
         cull_internals=True,
@@ -220,7 +220,7 @@ PRESETS: dict[str, PresetProfile] = {
     "SUBD_READY": PresetProfile(
         preset_id="SUBD_READY",
         name="Sub-D Ready",
-        description="Clean quad-dominant topology with minimal poles",
+        description="Mostly four-sided faces, ready for a Subdivision modifier",
         engine_mode="ORGANIC",
         strict_budget=False,
         cull_internals=True,
@@ -237,7 +237,7 @@ PRESETS: dict[str, PresetProfile] = {
     "CAD_PRECISION": PresetProfile(
         preset_id="CAD_PRECISION",
         name="CAD Precision",
-        description="Strict hard-surface silhouette, hole, and bevel preservation",
+        description="For machines and parts. Takes most care of holes, bevels and outline",
         engine_mode="HARD_SURFACE",
         strict_budget=False,
         cull_internals=True,
@@ -255,7 +255,7 @@ PRESETS: dict[str, PresetProfile] = {
     "PRINT_WATERTIGHT": PresetProfile(
         preset_id="PRINT_WATERTIGHT",
         name="3D Print Watertight",
-        description="Manifold watertight shell with thin/debris cleanup",
+        description="One sealed solid for 3D printing, with loose bits removed",
         engine_mode="HYBRID_AUTO",
         strict_budget=True,
         cull_internals=True,
@@ -272,7 +272,7 @@ PRESETS: dict[str, PresetProfile] = {
     "AI_CLEANUP": PresetProfile(
         preset_id="AI_CLEANUP",
         name="AI Mesh Cleanup",
-        description="Heal fused/non-manifold AI geometry safely without crushing detail",
+        description="Repair AI-generated or scanned models and reduce them gently",
         engine_mode="HYBRID_AUTO",
         strict_budget=False,
         cull_internals=True,

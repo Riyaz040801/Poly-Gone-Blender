@@ -72,6 +72,8 @@ class PolyGoneOptimizeResult(PropertyGroup):
     proxy_ref_tris: IntProperty(default=0, min=0)
     warnings_text: StringProperty(default="")
     summary_text: StringProperty(default="")
+    kept_original: BoolProperty(default=False)
+    keep_reason: StringProperty(default="")
     topology_goal: StringProperty(default="CLEAN_QUADS")
     val4_ratio: FloatProperty(default=-1.0)
     pole_6p: IntProperty(default=0)
@@ -173,96 +175,98 @@ class PolyGoneSettings(PropertyGroup):
     """User-facing settings for Poly Gone N-Panel and optimization pipeline."""
 
     ui_mode: EnumProperty(
-        name="UI Mode",
-        description="Switch between plain-English Easy Mode and full Expert controls",
+        name="Mode",
+        description="Easy shows only what you need. Expert shows every setting",
         items=[
-            ("SIMPLE", "Easy Mode", "4 plain-English controls for clean topology and fast results"),
-            ("ADVANCED", "Expert Mode", "Full feature thresholds, culling, presets, and symmetry controls"),
+            ("SIMPLE", "Easy", "Three choices and one button"),
+            ("ADVANCED", "Expert", "Show every setting and extra tool"),
         ],
         default="SIMPLE",
     )
     topology_goal: EnumProperty(
         name="Goal",
-        description="Choose the output topology style for optimization",
+        description="What you want to do with the model afterwards",
         items=[
-            ("CLEAN_QUADS", "Clean Quads", "Reworkable quad edge flow preserving creases and borders"),
-            ("KEEP_FLAT", "Keep Flat", "Merge flat panels cleanly with zero drift on planar faces"),
-            ("ULTRA_LOW", "Ultra Low", "Aggressive triangle reduction for games and distant LODs"),
+            ("CLEAN_QUADS", "Easy to Edit", "Neat four-sided faces. Best if you will keep modelling or sculpting"),
+            ("KEEP_FLAT", "Clean Flat Faces", "Merge needless faces on flat surfaces. Best for CAD and mechanical parts"),
+            ("ULTRA_LOW", "Fewest Faces", "Reduce triangles as far as possible. Best for games. Harder to edit later"),
         ],
         default="CLEAN_QUADS",
     )
     quality_level: EnumProperty(
         name="Detail",
-        description="Target mesh detail density in Easy Mode",
+        description="How much of the original detail to keep",
         items=[
-            ("LOW", "Low", "10% density"),
-            ("MEDIUM", "Medium", "25% density"),
-            ("HIGH", "High", "50% density"),
+            ("LOW", "Low", "Keep about 10%. For background objects. Small holes and bevels may be lost"),
+            ("MEDIUM", "Medium", "Keep about 25%. A good starting point for dense models"),
+            ("HIGH", "High", "Keep about 50%. Use this for small parts, holes and thin walls"),
         ],
         default="MEDIUM",
     )
     rearrange_mode: EnumProperty(
-        name="Rearrange Mode",
-        description="Strategy used when running Rearrange Topo on the active mesh",
+        name="Rebuild Style",
+        description="How Rebuild Faces should lay out the new faces",
         items=[
-            ("CLEAN_QUADS", "Clean Quads", "Rebuild clean quad flow aligned to sharp creases and borders"),
-            ("REBUILD_FLAT", "Rebuild Flat", "Dissolve redundant diagonals on flat panels with zero drift"),
-            ("SMOOTH_REFLOW", "Smooth Re-Flow", "Voxel remesh, smooth, and quad-reflow closed meshes"),
+            ("CLEAN_QUADS", "Neat Quads", "New four-sided faces that follow the sharp edges"),
+            ("REBUILD_FLAT", "Flat Faces", "Only tidy flat surfaces. The shape does not change"),
+            ("SMOOTH_REFLOW", "Smooth", "Rebuild and smooth the whole surface. For closed, rounded models"),
         ],
         default="CLEAN_QUADS",
     )
     project_to_backup: BoolProperty(
-        name="Project to Original Backup",
-        description="Project rearranged vertices back onto the saved backup snapshot for higher detail",
+        name="Match Original Shape",
+        description="Pull the new faces back onto the saved original so the shape stays accurate",
         default=True,
     )
     preset: EnumProperty(
         name="Preset",
+        description="Ready-made settings for a common job",
         items=list(PRESET_ENUM_ITEMS),
         default="AI_CLEANUP",
         update=_on_preset_update,
     )
     engine_mode: EnumProperty(
-        name="Engine",
+        name="Model Type",
+        description="What kind of model this is",
         items=[
-            ("HYBRID_AUTO", "Hybrid Auto", "Auto-classify planar hard-surface vs curved organic zones"),
-            ("HARD_SURFACE", "Hard-Surface", "Preserve sharp creases, flat panels, and circular holes"),
-            ("ORGANIC", "Organic Quad", "Field-aligned clean quad edge flow"),
+            ("HYBRID_AUTO", "Not Sure", "Let Poly Gone decide. Choosing a type yourself is more reliable"),
+            ("HARD_SURFACE", "Mechanical", "Machines, furniture, buildings: flat faces, sharp edges and holes"),
+            ("ORGANIC", "Organic", "Characters, animals, plants: smooth, rounded shapes"),
         ],
         default="HYBRID_AUTO",
     )
     budget_input_mode: EnumProperty(
-        name="Budget Mode",
-        description="Specify triangle budget as an absolute count or a ratio of source triangles",
+        name="Size By",
+        description="Set the final size as a number of triangles or as a percentage",
         items=[
-            ("TRIS", "Tris", "Absolute target triangle count"),
-            ("RATIO", "Ratio %", "Target percentage of source triangles"),
+            ("TRIS", "Number", "Type the number of triangles"),
+            ("RATIO", "Percentage", "Keep a share of the original triangles"),
         ],
         default="TRIS",
     )
     target_tris: IntProperty(
-        name="Target Triangles",
-        description="Target triangle budget for optimization output",
+        name="Triangles to Keep",
+        description="About how many triangles the finished model should have",
         default=10000,
         min=12,
         soft_max=500000,
     )
     target_ratio: FloatProperty(
-        name="Target Ratio",
-        description="Target triangle fraction relative to the source mesh",
+        name="Amount to Keep",
+        description="How much of the original triangle count to keep. 0.25 keeps a quarter",
         min=0.01,
         max=1.0,
         default=0.5,
         subtype="FACTOR",
     )
     strict_budget: BoolProperty(
-        name="Strict Budget",
-        description="Relax minor feature locks if needed to strictly meet target triangle budget",
+        name="Force Exact Limit",
+        description="Go below the triangle limit even if some small details are lost",
         default=False,
     )
     crease_angle: FloatProperty(
-        name="Crease Angle",
-        description="Angle above which edges are locked as hard features",
+        name="Sharp Edge Angle",
+        description="Edges bent more than this are kept sharp. Lower keeps more sharp edges",
         default=math.radians(35.0),
         min=math.radians(1.0),
         max=math.radians(179.0),
@@ -270,144 +274,144 @@ class PolyGoneSettings(PropertyGroup):
         update=_on_crease_angle_update,
     )
     coplanar_angle: FloatProperty(
-        name="Coplanar Angle",
-        description="Maximum dihedral angle for dissolving flat coplanar interior edges",
+        name="Flat Tolerance",
+        description="Faces bent less than this count as one flat surface",
         default=math.radians(1.5),
         min=0.0,
         max=math.radians(45.0),
         subtype="ANGLE",
     )
     dissolve_coplanar: BoolProperty(
-        name="Dissolve Coplanar",
-        description="Merge redundant coplanar interior edges after simplification",
+        name="Merge Flat Faces",
+        description="Remove edges that are not needed on flat surfaces",
         default=True,
     )
     cull_internals: BoolProperty(
-        name="Cull Hidden Internals",
-        description="Strip completely occluded interior islands before optimizing",
+        name="Remove Hidden Parts",
+        description="Delete whole parts sealed inside the model that nobody can see",
         default=True,
     )
     cull_interior_faces: BoolProperty(
-        name="Cull Interior Faces",
-        description="Also cull individual occluded faces (off by default to protect overlapping seams)",
+        name="Remove Hidden Faces Too",
+        description="Also delete single hidden faces. Can leave gaps where parts overlap",
         default=False,
     )
     heal_non_manifold: BoolProperty(
-        name="Heal Non-Manifold",
-        description="Clean loose debris and repair non-manifold edges before remeshing",
+        name="Fix Broken Mesh",
+        description="Repair loose bits and badly connected edges first. Leave this on",
         default=True,
     )
     force_watertight: BoolProperty(
-        name="Force Watertight",
-        description="Force manifold3d solid union/repair even on multi-island or open meshes",
+        name="Close All Holes",
+        description="Make one sealed solid for 3D printing. Fills every opening, even wanted ones",
         default=False,
     )
     lock_features: BoolProperty(
-        name="Lock Features",
-        description="Preserve sharp crease edges, seams, materials, and boundaries during simplification",
+        name="Keep Sharp Edges",
+        description="Protect sharp edges, UV seams, material borders and open edges",
         default=True,
     )
     lock_circular_holes: BoolProperty(
-        name="Lock Circular Holes",
-        description="Protect circular cutout boundary loops during hard-surface decimation",
+        name="Keep Round Holes",
+        description="Stop screw holes and other round cut-outs from losing their shape",
         default=True,
     )
     join_quads: BoolProperty(
-        name="Join Quads",
-        description="Join coplanar triangle pairs into clean quads after simplification",
+        name="Turn Triangles into Quads",
+        description="Join pairs of triangles into four-sided faces, which are easier to edit",
         default=True,
     )
     aggressiveness: FloatProperty(
-        name="Aggressiveness",
-        description="Simplification aggressiveness (lower preserves silhouette and fine bevels)",
+        name="Reduction Strength",
+        description="Low is careful and keeps the outline. High removes faces faster but is rougher",
         default=3.0,
         min=0.0,
         max=10.0,
     )
     max_deviation_pct: FloatProperty(
-        name="Max Deviation %",
-        description="Maximum allowed Hausdorff surface drift percentage before rolling back",
+        name="Max Shape Change",
+        description="Results that move the surface more than this are not used. Values under 2.5% still allow up to 2.5%",
         min=0.05,
         max=25.0,
         default=1.5,
         subtype="PERCENTAGE",
     )
     coarse_to_fine_enabled: BoolProperty(
-        name="Coarse-to-Fine Funnel",
-        description="Use progressive multi-stage coarse-to-fine reduction on dense meshes (>200K tris)",
+        name="Speed Up Big Models",
+        description="Reduce very dense models in stages so they finish sooner",
         default=True,
     )
     large_mesh_threshold_tris: IntProperty(
-        name="Large Mesh Threshold",
-        description="Triangle threshold above which Optimize prompts for separation or coarse-to-fine",
+        name="Warn Above",
+        description="Show a warning before working on models with more triangles than this",
         min=50_000,
         max=10_000_000,
         default=500_000,
     )
     separation_surface_type: EnumProperty(
-        name="Surface Profile",
-        description="Surface classification profile used when separating a mesh into parts",
+        name="Model Type",
+        description="What kind of model you are splitting",
         items=[
-            ("AUTO_DETECT", "Auto-Detect", "Classify zones automatically into Hard-Surface and Organic"),
-            ("HARD_SURFACE", "Hard-Surface", "Treat parts as hard-surface and allow spatial chunking"),
-            ("ORGANIC", "Organic", "Keep smooth organic islands intact for QuadriFlow"),
+            ("AUTO_DETECT", "Not Sure", "Let Poly Gone decide for each part"),
+            ("HARD_SURFACE", "Mechanical", "Flat faces and sharp edges. Very large parts may be cut into pieces"),
+            ("ORGANIC", "Organic", "Smooth shapes. Each one is kept whole"),
         ],
         default="AUTO_DETECT",
     )
     separation_mode: EnumProperty(
-        name="Separation Mode",
-        description="Strategy used to split the active mesh into organized sub-collections",
+        name="Split By",
+        description="How to decide where one part ends and the next begins",
         items=[
-            ("AUTO", "Auto", "Loose parts, surface-zone splitting, and large hard-surface chunking"),
-            ("BY_LOOSE_PARTS", "Loose Parts", "Separate disconnected mesh islands"),
-            ("BY_SURFACE_ZONE", "Surface Zones", "Split mixed shells into Hard-Surface and Organic zones"),
-            ("BY_MATERIAL", "By Material", "Split faces by assigned material slot"),
-            ("SPATIAL_CHUNKS", "Spatial Chunks", "Bisect dense geometry along bounding-box axes"),
+            ("AUTO", "Automatic", "Pick the best way to split. Start with this"),
+            ("BY_LOOSE_PARTS", "Loose Parts", "Split pieces that are not connected to each other"),
+            ("BY_SURFACE_ZONE", "Surface Type", "Split mechanical areas from smooth areas"),
+            ("BY_MATERIAL", "Material", "Split wherever the material changes"),
+            ("SPATIAL_CHUNKS", "Equal Blocks", "Cut a dense model into blocks. Leaves cut lines between them"),
         ],
         default="AUTO",
     )
     max_chunk_tris: IntProperty(
-        name="Max Chunk Tris",
-        description="Maximum triangles per hard-surface part before spatial chunk bisection",
+        name="Largest Part Size",
+        description="Mechanical parts with more triangles than this are cut into smaller pieces",
         min=10_000,
         max=2_000_000,
         default=250_000,
     )
-    symmetry_x: BoolProperty(name="X", description="Enforce X symmetry", default=False)
-    symmetry_y: BoolProperty(name="Y", description="Enforce Y symmetry", default=False)
-    symmetry_z: BoolProperty(name="Z", description="Enforce Z symmetry", default=False)
+    symmetry_x: BoolProperty(name="X", description="Make both sides match, mirrored along X", default=False)
+    symmetry_y: BoolProperty(name="Y", description="Make both sides match, mirrored along Y", default=False)
+    symmetry_z: BoolProperty(name="Z", description="Make both sides match, mirrored along Z", default=False)
     keep_backup: BoolProperty(
-        name="Non-Destructive Backup",
-        description="Snapshot original mesh into _PolyGone_Backups before modifying",
+        name="Save Original First",
+        description="Keep a hidden copy so Restore Original can bring it back. Leave this on",
         default=True,
     )
     show_overlay: BoolProperty(
-        name="Show Overlay",
-        description="Display creases, non-manifold defects, high poles, and drift heatmap in 3D View",
+        name="Show Check View",
+        description="Colour the model in the viewport to show problems",
         default=False,
         update=_sync_overlay_from_settings,
     )
     overlay_creases: BoolProperty(
-        name="Creases",
-        description="Highlight sharp crease and guide seam edges in the viewport overlay",
+        name="Sharp Edges",
+        description="Draw sharp edges in cyan",
         default=True,
         update=_sync_overlay_from_settings,
     )
     overlay_defects: BoolProperty(
-        name="Defects",
-        description="Highlight non-manifold edges and 6+ valence poles in the viewport overlay",
+        name="Problems",
+        description="Draw broken edges in red and messy points in orange",
         default=True,
         update=_sync_overlay_from_settings,
     )
     overlay_heatmap: BoolProperty(
-        name="Heatmap",
-        description="Display surface drift heatmap relative to the backup snapshot",
+        name="Shape Change",
+        description="Colour the surface by how far it is from the original: green is good, red is bad",
         default=True,
         update=_sync_overlay_from_settings,
     )
     heatmap_max_pct: FloatProperty(
-        name="Heatmap Max Drift %",
-        description="Surface drift percentage mapped to red on the overlay heatmap",
+        name="Red Means",
+        description="How much shape change is shown as full red",
         default=2.0,
         min=0.05,
         max=25.0,
@@ -415,31 +419,31 @@ class PolyGoneSettings(PropertyGroup):
         update=_sync_overlay_from_settings,
     )
     batch_scope: EnumProperty(
-        name="Batch Scope",
-        description="Target mesh objects for batch optimization and restore",
+        name="Apply To",
+        description="Which models to process",
         items=[
-            ("SELECTED", "Selected", "Process all selected mesh objects"),
-            ("COLLECTION", "Collection", "Process all mesh objects inside the target collection"),
+            ("SELECTED", "Selected", "All selected models"),
+            ("COLLECTION", "Collection", "Every model in one collection"),
         ],
         default="SELECTED",
     )
     batch_collection: PointerProperty(
         name="Collection",
-        description="Collection containing mesh objects to optimize or restore",
+        description="The collection that holds the models to process",
         type=bpy.types.Collection,
     )
     batch_budget_mode: EnumProperty(
-        name="Batch Budget Mode",
-        description="How the target triangle budget is applied across batch objects",
+        name="Triangle Limit",
+        description="Whether the triangle limit is shared or applies to each model",
         items=[
-            ("TOTAL_BUDGET", "Total Budget", "Split target budget proportionally across all parts"),
-            ("PER_OBJECT", "Per Object", "Apply target budget independently to each object"),
+            ("TOTAL_BUDGET", "Shared", "Share the limit between all models. Bigger ones get more"),
+            ("PER_OBJECT", "Each Model", "Every model gets the full limit"),
         ],
         default="TOTAL_BUDGET",
     )
     batch_honor_engine_override: BoolProperty(
-        name="Honor Part Engine Overrides",
-        description="Respect per-part Hard-Surface / Organic tags set by Mesh Separator",
+        name="Use Each Part's Own Type",
+        description="Use the model type that Split Model saved on each part",
         default=True,
     )
 

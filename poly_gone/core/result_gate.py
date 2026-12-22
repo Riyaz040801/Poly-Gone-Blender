@@ -1,0 +1,171 @@
+"""Shared acceptance check that every solver result must pass before it replaces a mesh."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import bmesh
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+
+from ._mesh_utils import (
+    bmesh_bbox_diag,
+    collect_face_islands,
+    count_bmesh_tris,
+    count_non_manifold_edges,
+)
+from .budget import DeviationMetrics, compute_deviation_metrics
+
+DEFAULT_MAX_ERROR_PCT = 2.5
+
+# Parts and openings smaller than these shares of the model size are treated as debris.
+_MIN_PART_SIZE_RATIO = 0.01
+_MIN_OPENING_SIZE_RATIO = 0.025
+# A part counts as lost when some of its surface is further from the result than this share of its own size.
+_LOST_PART_GAP_RATIO = 0.25
+_MAX_SAMPLES_PER_PART = 64
+# Remeshers leave the odd folded quad in tight corners; more than this share is visible damage.
+_MAX_FOLDED_RATIO = 0.005
+
+
+@dataclass(frozen=True, slots=True)
+class ResultVerdict:
+    """Outcome of ``evaluate_result``; ``reasons`` are short, user-facing sentences."""
+
+    ok: bool
+    reasons: tuple[str, ...]
+    deviation: DeviationMetrics
+
+
+def _size_of(points: list[Vector]) -> float:
+    if not points:
+        return 0.0
+    lo = [min(p[i] for p in points) for i in range(3)]
+    hi = [max(p[i] for p in points) for i in range(3)]
+    return math.dist(lo, hi)
+
+
+def _count_openings(bm: bmesh.types.BMesh, min_size: float) -> int:
+    """Count connected boundary loops at least ``min_size`` across."""
+    neighbours: dict[bmesh.types.BMVert, list[bmesh.types.BMVert]] = {}
+    for edge in bm.edges:
+        if len(edge.link_faces) == 1:
+            a, b = edge.verts
+            neighbours.setdefault(a, []).append(b)
+            neighbours.setdefault(b, []).append(a)
+
+    seen: set[bmesh.types.BMVert] = set()
+    count = 0
+    for start in neighbours:
+        if start in seen:
+            continue
+        seen.add(start)
+        stack = [start]
+        loop: list[Vector] = []
+        while stack:
+            vert = stack.pop()
+            loop.append(vert.co)
+            for other in neighbours[vert]:
+                if other not in seen:
+                    seen.add(other)
+                    stack.append(other)
+        if _size_of(loop) >= min_size:
+            count += 1
+    return count
+
+
+def _count_lost_parts(
+    ref_bm: bmesh.types.BMesh,
+    out_bm: bmesh.types.BMesh,
+    diag: float,
+) -> int:
+    """Count separate reference parts whose surface is no longer covered by the result."""
+    islands = collect_face_islands(ref_bm)
+    if len(islands) < 2:
+        return 0  # The overall shape error already covers a single part.
+
+    out_bvh = BVHTree.FromBMesh(out_bm, epsilon=max(1e-9, diag * 1e-6))
+    lost = 0
+    for island in islands:
+        points = [v.co for v in {v for face in island for v in face.verts}]
+        size = _size_of(points)
+        if size < diag * _MIN_PART_SIZE_RATIO:
+            continue
+        max_gap = size * _LOST_PART_GAP_RATIO
+        step = max(1, len(points) // _MAX_SAMPLES_PER_PART)
+        for co in points[::step]:
+            dist = out_bvh.find_nearest(co)[3]
+            if dist is None or dist > max_gap:
+                lost += 1
+                break
+    return lost
+
+
+def _is_folded_over(face: bmesh.types.BMFace) -> bool:
+    """Return True when a quad's two triangles face opposite ways whichever diagonal splits it.
+
+    Stricter than the ``folded_quad_count`` metric, which also flags harmless concave or
+    straight-cornered quads on flat surfaces.
+    """
+    a, b, c, d = (v.co for v in face.verts)
+    split_ac = (b - a).cross(c - a).dot((c - a).cross(d - a))
+    split_bd = (c - b).cross(d - b).dot((d - b).cross(a - b))
+    return split_ac < 0.0 and split_bd < 0.0
+
+
+def _count_folded_quads(bm: bmesh.types.BMesh) -> int:
+    return sum(1 for f in bm.faces if len(f.verts) == 4 and _is_folded_over(f))
+
+
+def evaluate_result(
+    ref_bm: bmesh.types.BMesh,
+    out_bm: bmesh.types.BMesh,
+    max_error_pct: float = DEFAULT_MAX_ERROR_PCT,
+    target_tris: int = 0,
+) -> ResultVerdict:
+    """Compare a solver result with the mesh it was made from.
+
+    Checks shape error, extra triangles, new broken edges, folded quads, lost parts, and
+    closed openings. Extra triangles are allowed only when ``target_tris`` asks for them.
+    """
+    zero = DeviationMetrics(0.0, 0.0, 0.0)
+    if not out_bm.faces:
+        return ResultVerdict(False, ("Nothing would be left",), zero)
+    if not all(math.isfinite(c) for v in out_bm.verts for c in v.co):
+        return ResultVerdict(False, ("The result was broken",), zero)
+    if not ref_bm.faces:
+        return ResultVerdict(True, (), zero)
+
+    reasons: list[str] = []
+    limit = float(max_error_pct)
+    diag = bmesh_bbox_diag(ref_bm)
+    deviation = compute_deviation_metrics(ref_bm, out_bm)
+    if not deviation.max_error_pct <= limit:  # also catches NaN
+        reasons.append(f"Shape would change {deviation.max_error_pct:.1f}% (max {limit:g}%)")
+
+    ref_tris, out_tris = count_bmesh_tris(ref_bm), count_bmesh_tris(out_bm)
+    if out_tris > ref_tris >= target_tris:
+        reasons.append(f"It would add triangles ({ref_tris:,} to {out_tris:,})")
+
+    new_broken = count_non_manifold_edges(out_bm) - count_non_manifold_edges(ref_bm)
+    if new_broken > 0:
+        reasons.append(f"It would add {new_broken} broken edges")
+
+    folded = _count_folded_quads(out_bm)
+    if folded > _count_folded_quads(ref_bm) and folded > len(out_bm.faces) * _MAX_FOLDED_RATIO:
+        reasons.append(f"It would fold {folded} faces over")
+
+    if diag > 1e-12:
+        lost = _count_lost_parts(ref_bm, out_bm, diag)
+        if lost:
+            reasons.append(f"It would lose {lost} separate part{'s' if lost > 1 else ''}")
+        min_opening = diag * _MIN_OPENING_SIZE_RATIO
+        closed = _count_openings(ref_bm, min_opening) - _count_openings(out_bm, min_opening)
+        if closed > 0:
+            reasons.append(f"It would close {closed} opening{'s' if closed > 1 else ''}")
+
+    return ResultVerdict(not reasons, tuple(reasons), deviation)
+
+
+__all__ = ["DEFAULT_MAX_ERROR_PCT", "ResultVerdict", "evaluate_result"]

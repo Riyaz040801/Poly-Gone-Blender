@@ -27,6 +27,7 @@ from ..core.separate import (
     merge_separated_parts,
     separate_mesh_object,
 )
+from ..pipeline.background import BackgroundSession, create_responsive_session
 from ..pipeline.batch import (
     BatchOptimizeReport,
     allocate_proportional_budgets,
@@ -50,7 +51,6 @@ from ..pipeline.runner import (
     OptimizePipelineSession,
     _get_owned_backup,
     backup_original_object,
-    create_optimize_session,
     restore_original_object,
     run_optimize_pipeline,
 )
@@ -285,6 +285,8 @@ def _populate_optimize_state(
     opt_state.face_count = resolved_faces
 
     opt_state.warnings_text = "; ".join(report.warnings) if report.warnings else ""
+    opt_state.kept_original = report.kept_original
+    opt_state.keep_reason = report.keep_reason
     opt_state.summary_text = _format_goal_summary(
         report.initial_tris,
         report.final_tris,
@@ -335,6 +337,8 @@ def _populate_rearrange_state(
 
     combined_warnings = (*report.warnings, *report.uv_warnings)
     opt_state.warnings_text = "; ".join(combined_warnings) if combined_warnings else ""
+    opt_state.kept_original = not report.success
+    opt_state.keep_reason = "" if report.success else "No better face layout was found"
     opt_state.summary_text = _format_goal_summary(
         initial_tris,
         final_tris,
@@ -368,10 +372,12 @@ def _populate_batch_state(context: bpy.types.Context, report: BatchOptimizeRepor
     for obj_rep in report.object_reports:
         warnings.extend(obj_rep.warnings)
     batch_state.warnings_text = "; ".join(warnings[:4]) if warnings else ""
+    kept = sum(1 for obj_rep in report.object_reports if obj_rep.kept_original)
     batch_state.summary_text = (
         f"{report.succeeded}/{report.total_objects} OK | "
         f"{report.total_initial_tris:,} -> {report.total_final_tris:,} tris | "
         f"Failed: {report.failed}"
+        + (f" | Not changed: {kept}" if kept else "")
     )
 
 
@@ -426,11 +432,104 @@ def _build_per_object_batch_config(
     return replace(base_cfg, **updates) if updates else base_cfg
 
 
+class _ShowsProgress:
+    """Mixin: show the loading box and cursor percentage while an operator works.
+
+    An operator with ``_make_session`` runs in a hidden Blender. Any other one takes seconds at
+    most, so the box is drawn first and ``execute`` runs once it is on screen.
+    """
+
+    busy_text = "Working"
+    busy_min_tris = 50_000
+
+    _timer: Any = None
+    _session: Any = None
+    _ticks: int = 0
+
+    def _make_session(self, context: bpy.types.Context, obj: bpy.types.Object) -> Any:
+        return None
+
+    def _finish_session(self, context: bpy.types.Context, session: Any) -> set[str]:
+        return {"FINISHED"}
+
+    def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
+        if getattr(context, "window", None) is None or bpy.app.background:
+            return self.execute(context)
+        obj = _active_mesh_object(context)
+        self._session = self._make_session(context, obj) if obj is not None else None
+        if self._session is None and obj is not None and _count_mesh_tris_fast(obj) < self.busy_min_tris:
+            return self.execute(context)
+
+        self._ticks = 0
+        name = obj.name if obj is not None else ""
+        progress = get_progress_state()
+        progress.start(title=f"{self.busy_text} {name}".strip(), target_obj_name=name, stage_label="Getting ready")
+        progress.follow_mouse(event)
+        enable_progress_hud()
+        begin_wm_progress(context, 0, 100)
+        trigger_ui_redraw(context)
+        _set_active_modal_abort(lambda: self._stop(None))
+        self._timer = context.window_manager.event_timer_add(0.1, window=context.window)
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def _release(self, context: bpy.types.Context | None) -> None:
+        wm = getattr(context or bpy.context, "window_manager", None)
+        _remove_timer_safe(wm, self._timer)
+        self._timer = None
+        _set_active_modal_abort(None)
+
+    def _stop(self, context: bpy.types.Context | None) -> None:
+        if self._session is not None:
+            self._session.abort()
+            self._session = None
+        self._release(context)
+        cancel_active_progress(context)
+        trigger_ui_redraw(context)
+
+    def modal(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
+        progress = get_progress_state()
+        if (event.type == "ESC" and event.value == "PRESS") or progress.cancel_requested or not progress.active:
+            self._stop(context)
+            self.report({"WARNING"}, "Stopped. Your model was not changed.")
+            return {"CANCELLED"}
+        progress.follow_mouse(event)
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+
+        self._ticks += 1
+        if self._session is None:
+            progress.update(fraction=0.1 * self._ticks, stage_label="Working, this takes a few seconds")
+            update_wm_progress(0.1 * self._ticks, context)
+            trigger_ui_redraw(context)
+            if self._ticks < 4:  # Let the box reach the screen before the work starts.
+                return {"RUNNING_MODAL"}
+            try:
+                return self.execute(context)
+            finally:
+                self._release(context)
+                _finish_progress_cleanly(context)
+
+        status = self._session.step()
+        progress.update(fraction=self._session.fraction, stage_label=self._session.stage_label)
+        update_wm_progress(self._session.fraction, context)
+        trigger_ui_redraw(context)
+        if status == "running":
+            return {"RUNNING_MODAL"}
+        session, self._session = self._session, None
+        self._release(context)
+        _finish_progress_cleanly(context)
+        if status == "error":
+            self.report({"ERROR"}, session.error or "Something went wrong. Your model was not changed.")
+            return {"CANCELLED"}
+        return self._finish_session(context, session)
+
+
 class POLYGONE_OT_audit_mesh(Operator):
-    """Analyze the active mesh for topology, poles, non-manifold defects, and hidden internals"""
+    """Look for problems in the selected model. Nothing is changed"""
 
     bl_idname = "poly_gone.audit_mesh"
-    bl_label = "Audit Active Mesh"
+    bl_label = "Check Model"
     bl_options = {"REGISTER"}
 
     _timer: Any = None
@@ -475,12 +574,13 @@ class POLYGONE_OT_audit_mesh(Operator):
         self._step_phase = 0
 
         progress.start(
-            title=f"Poly Gone — Auditing {obj.name} ({tri_count:,} tris)",
+            title=f"Checking {obj.name}",
             stage_total=1,
             target_obj_name=obj.name,
-            stage_label="Scanning topology & occlusion",
+            stage_label="Studying the model",
             stage_index=1,
         )
+        progress.follow_mouse(_event)
         enable_progress_hud()
         begin_wm_progress(context, 0, 100)
         update_wm_progress(0.1, context)
@@ -488,7 +588,7 @@ class POLYGONE_OT_audit_mesh(Operator):
 
         _set_active_modal_abort(lambda: self._cleanup_modal(None, aborted=True))
         self._window = context.window
-        self._timer = context.window_manager.event_timer_add(0.05, window=context.window)
+        self._timer = context.window_manager.event_timer_add(0.1, window=context.window)
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
@@ -498,17 +598,18 @@ class POLYGONE_OT_audit_mesh(Operator):
             self.report({"WARNING"}, "Poly Gone audit cancelled")
             return {"CANCELLED"}
 
+        progress = get_progress_state()
+        progress.follow_mouse(event)
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
 
-        progress = get_progress_state()
         if progress.cancel_requested or not progress.active:
             self._cleanup_modal(context, aborted=True)
             return {"CANCELLED"}
 
         if self._step_phase == 0:
             self._step_phase = 1
-            progress.update(fraction=0.35, detail="Computing vectorized mesh metrics...")
+            progress.update(fraction=0.35, detail="")
             update_wm_progress(0.35, context)
             trigger_ui_redraw(context)
             return {"RUNNING_MODAL"}
@@ -555,41 +656,41 @@ class POLYGONE_OT_audit_mesh(Operator):
 
 
 class POLYGONE_OT_large_mesh_prompt(Operator):
-    """Warn about >500K single-mesh optimization and offer organized separation or coarse-to-fine"""
+    """Choose what to do with a very large model"""
 
     bl_idname = "poly_gone.large_mesh_prompt"
-    bl_label = "Large Mesh Detected (>500K Tris)"
+    bl_label = "This Model Is Very Large"
     bl_options = {"REGISTER"}
 
     large_mesh_action: EnumProperty(
         name="Action",
-        description="Choose how to handle this dense mesh",
+        description="What to do with this large model",
         items=[
             (
                 "AUTO_SEPARATE",
-                "Auto-Separate into Sub-Collections",
-                "Recommended for speed: split parts into <Name>_PolyGone_Parts and keep original safe",
+                "Split It into Parts for Me",
+                "Fastest. Makes a new collection of parts and keeps the original safe",
             ),
             (
                 "MANUAL_SEPARATE",
-                "Stop to Separate Manually",
-                "Cancel so you can split logical components in Edit Mode (P -> By Loose Parts)",
+                "Stop, I Will Split It Myself",
+                "Nothing is changed. In Edit Mode press P to split the model",
             ),
             (
                 "PROCEED_SINGLE",
-                "Optimize as Single Mesh (Coarse-to-Fine)",
-                "Run progressive multi-stage coarse-to-fine optimization on the whole mesh",
+                "Continue with the Whole Model",
+                "Can take several minutes, and Blender may stop responding while it works",
             ),
         ],
         default="AUTO_SEPARATE",
     )
     separation_surface_type: EnumProperty(
-        name="Surface Profile",
-        description="Tell the separator whether this object is Hard-Surface, Organic, or Mixed",
+        name="Model Type",
+        description="What kind of model you are splitting",
         items=[
-            ("AUTO_DETECT", "Auto-Detect", "Classify islands and zones automatically"),
-            ("HARD_SURFACE", "Hard-Surface", "Preserve sharp creases/holes; allow spatial chunks"),
-            ("ORGANIC", "Organic", "Keep smooth organic islands intact for QuadriFlow"),
+            ("AUTO_DETECT", "Not Sure", "Let Poly Gone decide for each part"),
+            ("HARD_SURFACE", "Mechanical", "Flat faces and sharp edges. Very large parts may be cut into pieces"),
+            ("ORGANIC", "Organic", "Smooth shapes. Each one is kept whole"),
         ],
         default="AUTO_DETECT",
     )
@@ -618,16 +719,16 @@ class POLYGONE_OT_large_mesh_prompt(Operator):
 
         warn_box = layout.box()
         warn_box.alert = True
-        warn_box.label(text="Accuracy Warning:", icon="ERROR")
+        warn_box.label(text="Before you split:", icon="ERROR")
         for line in textwrap.wrap(_SEPARATION_ACCURACY_WARNING, width=62):
             warn_box.label(text=line)
 
-        layout.label(text="Surface Profile (for Auto-Separate):")
+        layout.label(text="Model type (used when splitting):")
         row = layout.row(align=True)
         row.prop(self, "separation_surface_type", expand=True)
 
         layout.separator(factor=0.5)
-        layout.label(text="Choose Next Step:")
+        layout.label(text="What do you want to do?")
         col = layout.column(align=True)
         col.prop(self, "large_mesh_action", expand=True)
 
@@ -662,12 +763,13 @@ class POLYGONE_OT_large_mesh_prompt(Operator):
         return {"FINISHED"}
 
 
-class POLYGONE_OT_separate_mesh(Operator):
-    """Separate the active mesh into organized sub-collections under <Name>_PolyGone_Parts"""
+class POLYGONE_OT_separate_mesh(_ShowsProgress, Operator):
+    """Split the model into smaller parts in a new collection. The original is kept safe"""
 
     bl_idname = "poly_gone.separate_mesh"
-    bl_label = "Separate Mesh into Parts"
+    bl_label = "Split Model into Parts"
     bl_options = {"REGISTER", "UNDO"}
+    busy_text = "Splitting"
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -733,12 +835,13 @@ class POLYGONE_OT_separate_mesh(Operator):
         return {"FINISHED"}
 
 
-class POLYGONE_OT_merge_parts(Operator):
-    """Merge separated/optimized mesh parts back into a single object"""
+class POLYGONE_OT_merge_parts(_ShowsProgress, Operator):
+    """Join the split parts back into one model"""
 
     bl_idname = "poly_gone.merge_parts"
-    bl_label = "Merge Optimized Parts"
+    bl_label = "Join Parts Again"
     bl_options = {"REGISTER", "UNDO"}
+    busy_text = "Joining"
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -789,10 +892,10 @@ class POLYGONE_OT_merge_parts(Operator):
 
 
 class POLYGONE_OT_backup_snapshot(Operator):
-    """Save a hidden non-destructive backup snapshot of the active mesh"""
+    """Save a hidden copy of the model as it is now"""
 
     bl_idname = "poly_gone.backup_snapshot"
-    bl_label = "Snapshot Backup"
+    bl_label = "Save Copy"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -808,12 +911,13 @@ class POLYGONE_OT_backup_snapshot(Operator):
         return {"FINISHED"}
 
 
-class POLYGONE_OT_restore_backup(Operator):
-    """Restore the active mesh (or separated part tree) from its non-destructive Poly Gone backup"""
+class POLYGONE_OT_restore_backup(_ShowsProgress, Operator):
+    """Bring back the model as it was before Poly Gone changed it"""
 
     bl_idname = "poly_gone.restore_backup"
-    bl_label = "Restore Backup"
+    bl_label = "Restore Original"
     bl_options = {"REGISTER", "UNDO"}
+    busy_text = "Restoring"
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -852,12 +956,13 @@ class POLYGONE_OT_restore_backup(Operator):
         return {"FINISHED"}
 
 
-class POLYGONE_OT_repair_mesh(Operator):
-    """Heal loose debris, non-manifold edges, and optional watertightness on the active mesh"""
+class POLYGONE_OT_repair_mesh(_ShowsProgress, Operator):
+    """Only repair the model: remove loose bits and fix badly connected edges"""
 
     bl_idname = "poly_gone.repair_mesh"
     bl_label = "Repair Mesh"
     bl_options = {"REGISTER", "UNDO"}
+    busy_text = "Repairing"
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -884,12 +989,13 @@ class POLYGONE_OT_repair_mesh(Operator):
         return {"FINISHED"}
 
 
-class POLYGONE_OT_cull_occluded(Operator):
-    """Strip completely hidden interior geometry from the active mesh"""
+class POLYGONE_OT_cull_occluded(_ShowsProgress, Operator):
+    """Only delete parts hidden inside the model that nobody can see"""
 
     bl_idname = "poly_gone.cull_occluded"
-    bl_label = "Cull Occluded Internals"
+    bl_label = "Remove Hidden Parts"
     bl_options = {"REGISTER", "UNDO"}
+    busy_text = "Removing hidden parts from"
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -912,7 +1018,7 @@ class POLYGONE_OT_cull_occluded(Operator):
 
 
 class POLYGONE_OT_optimize_budget(Operator):
-    """Run full optimization pipeline (repair, internal cull, classification, remeshing, and budget)"""
+    """Clean up and reduce the selected model using the choices above"""
 
     bl_idname = "poly_gone.optimize_budget"
     bl_label = "Optimize Mesh"
@@ -985,17 +1091,18 @@ class POLYGONE_OT_optimize_budget(Operator):
             quadwild_executable=_get_quadwild_executable(context),
             source_tris=tri_count,
         )
-        session = create_optimize_session(context, obj, cfg)
+        session = create_responsive_session(context, obj, cfg, tri_count)
         self._session = session
         self._target_obj_name = obj.name
 
         progress.start(
-            title=f"Poly Gone — Optimizing {obj.name} ({tri_count:,} tris)",
+            title=f"Optimizing {obj.name} ({tri_count:,} triangles)",
             stage_total=session.stage_total,
             target_obj_name=obj.name,
             stage_label=session.stage_label,
             stage_index=1,
         )
+        progress.follow_mouse(_event)
         enable_progress_hud()
         begin_wm_progress(context, 0, 100)
         update_wm_progress(0.0, context)
@@ -1003,7 +1110,7 @@ class POLYGONE_OT_optimize_budget(Operator):
 
         _set_active_modal_abort(lambda: self._abort_modal(None))
         self._window = context.window
-        self._timer = context.window_manager.event_timer_add(0.05, window=context.window)
+        self._timer = context.window_manager.event_timer_add(0.1, window=context.window)
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
@@ -1013,10 +1120,11 @@ class POLYGONE_OT_optimize_budget(Operator):
             self.report({"WARNING"}, "Poly Gone optimization cancelled (ESC)")
             return {"CANCELLED"}
 
+        progress = get_progress_state()
+        progress.follow_mouse(event)
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
 
-        progress = get_progress_state()
         if progress.cancel_requested or not progress.active or self._session is None:
             self._abort_modal(context)
             return {"CANCELLED"}
@@ -1056,10 +1164,13 @@ class POLYGONE_OT_optimize_budget(Operator):
         _populate_optimize_state(context, report, face_count=face_count)
         if target_obj is not None:
             _refresh_overlay_if_enabled(context, target_obj)
-        _push_undo_safe("Poly Gone Optimize")
+        if not report.kept_original:
+            _push_undo_safe("Poly Gone Optimize")
 
         for warn in report.warnings:
             self.report({"WARNING"}, warn)
+        if report.kept_original:
+            return {"FINISHED"}
 
         opt_state = context.scene.poly_gone_opt
         self.report(
@@ -1092,6 +1203,8 @@ class POLYGONE_OT_optimize_budget(Operator):
 
         for warn in report.warnings:
             self.report({"WARNING"}, warn)
+        if report.kept_original:
+            return {"FINISHED"}
 
         opt_state = context.scene.poly_gone_opt
         self.report(
@@ -1104,53 +1217,50 @@ class POLYGONE_OT_optimize_budget(Operator):
         return {"FINISHED"}
 
 
-class POLYGONE_OT_rearrange_topo(Operator):
-    """Rebuild and clean topology on the active mesh using safe surface projection"""
+class POLYGONE_OT_rearrange_topo(_ShowsProgress, Operator):
+    """Lay out new faces at about the same count. Use this when the faces look messy"""
 
     bl_idname = "poly_gone.rearrange_topo"
-    bl_label = "Rearrange Topo"
+    bl_label = "Rebuild Faces"
     bl_options = {"REGISTER", "UNDO"}
+    busy_text = "Rebuilding faces of"
 
     mode: EnumProperty(
-        name="Rearrange Mode",
-        description="Optional override for Rearrange Topo mode (defaults to scene setting)",
+        name="Rebuild Style",
+        description="How the new faces should be laid out",
         items=[
-            ("DEFAULT", "Use Settings", "Use the Rearrange Mode configured in scene settings"),
-            ("CLEAN_QUADS", "Clean Quads", "Rebuild clean quad flow aligned to sharp creases and borders"),
-            ("REBUILD_FLAT", "Rebuild Flat", "Dissolve redundant diagonals on flat panels with zero drift"),
-            ("SMOOTH_REFLOW", "Smooth Re-Flow", "Voxel remesh, smooth, and quad-reflow closed meshes"),
+            ("DEFAULT", "Use Panel Setting", "Use the style chosen in the panel"),
+            ("CLEAN_QUADS", "Neat Quads", "New four-sided faces that follow the sharp edges"),
+            ("REBUILD_FLAT", "Flat Faces", "Only tidy flat surfaces. The shape does not change"),
+            ("SMOOTH_REFLOW", "Smooth", "Rebuild and smooth the whole surface. For closed, rounded models"),
         ],
         default="DEFAULT",
         options={"SKIP_SAVE"},
     )
     target_faces: IntProperty(
         name="Target Faces",
-        description="Optional face count override (0 keeps current triangulated density)",
+        description="How many faces to make. 0 keeps about the same number",
         default=0,
         min=0,
         soft_max=500000,
         options={"SKIP_SAVE"},
     )
 
+    _initial_tris: int = 0
+    _obj_name: str = ""
+
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         return _active_mesh_object(context) is not None and not get_progress_state().active
 
-    def execute(self, context: bpy.types.Context) -> set[str]:
-        obj = _active_mesh_object(context)
-        if obj is None:
-            self.report({"WARNING"}, "Select a Mesh object to rearrange")
-            return {"CANCELLED"}
-
+    def _make_config(self, context: bpy.types.Context) -> RearrangeConfig:
         settings = context.scene.poly_gone
         resolved_mode = (
             str(settings.rearrange_mode).upper()
             if self.mode == "DEFAULT"
             else str(self.mode).upper()
         )
-        initial_tris = _count_mesh_tris_fast(obj)
-
-        cfg = RearrangeConfig(
+        return RearrangeConfig(
             mode=resolved_mode,
             target_faces=int(self.target_faces),
             crease_angle_rad=float(settings.crease_angle),
@@ -1158,7 +1268,30 @@ class POLYGONE_OT_rearrange_topo(Operator):
             max_deviation_pct=max(float(settings.max_deviation_pct), 2.5),
             quadwild_executable=_get_quadwild_executable(context),
         )
-        report = rearrange_mesh_object(context, obj, cfg)
+
+    def _make_session(self, context: bpy.types.Context, obj: bpy.types.Object) -> Any:
+        self._initial_tris = _count_mesh_tris_fast(obj)
+        self._obj_name = obj.name
+        return BackgroundSession(context, obj, self._make_config(context))
+
+    def _finish_session(self, context: bpy.types.Context, session: Any) -> set[str]:
+        return self._show_report(context, bpy.data.objects[self._obj_name], session.report)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        obj = _active_mesh_object(context)
+        if obj is None:
+            self.report({"WARNING"}, "Select a Mesh object to rearrange")
+            return {"CANCELLED"}
+        self._initial_tris = _count_mesh_tris_fast(obj)
+        return self._show_report(context, obj, rearrange_mesh_object(context, obj, self._make_config(context)))
+
+    def _show_report(
+        self,
+        context: bpy.types.Context,
+        obj: bpy.types.Object,
+        report: RearrangeReport,
+    ) -> set[str]:
+        initial_tris = self._initial_tris
         final_tris = _count_mesh_tris_fast(obj)
 
         _populate_rearrange_state(
@@ -1191,12 +1324,13 @@ class POLYGONE_OT_rearrange_topo(Operator):
         return {"FINISHED"}
 
 
-class POLYGONE_OT_toggle_overlay(Operator):
-    """Toggle the Poly Gone viewport diagnostic overlay and surface drift heatmap"""
+class POLYGONE_OT_toggle_overlay(_ShowsProgress, Operator):
+    """Show or hide colours on the model that point out problems"""
 
     bl_idname = "poly_gone.toggle_overlay"
-    bl_label = "Toggle Overlay"
+    bl_label = "Show Check View"
     bl_options = {"REGISTER"}
+    busy_text = "Coloring"
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -1239,12 +1373,13 @@ class POLYGONE_OT_toggle_overlay(Operator):
         return {"FINISHED"}
 
 
-class POLYGONE_OT_refresh_overlay(Operator):
-    """Rebuild cached Poly Gone viewport overlay buffers from the active mesh"""
+class POLYGONE_OT_refresh_overlay(_ShowsProgress, Operator):
+    """Update the check view after the model has changed"""
 
     bl_idname = "poly_gone.refresh_overlay"
-    bl_label = "Refresh Overlay"
+    bl_label = "Update Check View"
     bl_options = {"REGISTER"}
+    busy_text = "Coloring"
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -1306,10 +1441,10 @@ def _set_selected_edges_guide_crease(
 
 
 class POLYGONE_OT_mark_guide_crease(Operator):
-    """Mark selected Edit Mode edges as locked guide creases (seam + sharp)"""
+    """Protect the selected edges so they stay sharp. Works in Edit Mode"""
 
     bl_idname = "poly_gone.mark_guide_crease"
-    bl_label = "Mark Guide Crease"
+    bl_label = "Protect Edges"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -1329,10 +1464,10 @@ class POLYGONE_OT_mark_guide_crease(Operator):
 
 
 class POLYGONE_OT_clear_guide_crease(Operator):
-    """Clear guide crease (seam + sharp) flags from selected Edit Mode edges"""
+    """Stop protecting the selected edges. Works in Edit Mode"""
 
     bl_idname = "poly_gone.clear_guide_crease"
-    bl_label = "Clear Guide Crease"
+    bl_label = "Unprotect Edges"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -1362,10 +1497,10 @@ def _has_batch_source(context: bpy.types.Context) -> bool:
 
 
 class POLYGONE_OT_batch_optimize(Operator):
-    """Run the Poly Gone optimization pipeline across all selected or collection meshes"""
+    """Optimize all the chosen models one after another"""
 
     bl_idname = "poly_gone.batch_optimize"
-    bl_label = "Batch Optimize"
+    bl_label = "Optimize All"
     bl_options = {"REGISTER"}
 
     _timer: Any = None
@@ -1481,12 +1616,13 @@ class POLYGONE_OT_batch_optimize(Operator):
         self._errors = []
 
         progress.start(
-            title=f"Poly Gone — Batch Optimize ({self._total_objects} objects)",
+            title=f"Optimizing {self._total_objects} models",
             stage_total=self._total_objects,
             target_obj_name=self._target_names[0],
             stage_label=f"Preparing {self._target_names[0]}",
             stage_index=1,
         )
+        progress.follow_mouse(_event)
         enable_progress_hud()
         begin_wm_progress(context, 0, 100)
         update_wm_progress(0.0, context)
@@ -1494,7 +1630,7 @@ class POLYGONE_OT_batch_optimize(Operator):
 
         _set_active_modal_abort(lambda: self._abort_modal(None))
         self._window = context.window
-        self._timer = context.window_manager.event_timer_add(0.05, window=context.window)
+        self._timer = context.window_manager.event_timer_add(0.1, window=context.window)
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
@@ -1504,10 +1640,11 @@ class POLYGONE_OT_batch_optimize(Operator):
             self.report({"WARNING"}, "Poly Gone batch optimization cancelled (ESC)")
             return {"CANCELLED"}
 
+        progress = get_progress_state()
+        progress.follow_mouse(event)
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
 
-        progress = get_progress_state()
         if progress.cancel_requested or not progress.active:
             self._abort_modal(context)
             return {"CANCELLED"}
@@ -1522,7 +1659,9 @@ class POLYGONE_OT_batch_optimize(Operator):
                 continue
             part_cfg = self._target_configs[self._current_idx]
             try:
-                self._current_session = create_optimize_session(context, obj, part_cfg)
+                self._current_session = create_responsive_session(
+                    context, obj, part_cfg, _count_mesh_tris_fast(obj)
+                )
             except Exception as exc:
                 self._failed += 1
                 self._errors.append((name, f"{type(exc).__name__}: {exc}"))
@@ -1682,10 +1821,10 @@ class POLYGONE_OT_batch_optimize(Operator):
 
 
 class POLYGONE_OT_batch_restore(Operator):
-    """Restore original mesh snapshots for all selected or collection meshes"""
+    """Bring back the originals of all the chosen models"""
 
     bl_idname = "poly_gone.batch_restore"
-    bl_label = "Batch Restore"
+    bl_label = "Restore All"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -1724,15 +1863,15 @@ def _resolve_preset_filepath(raw_path: str) -> str:
 
 
 class POLYGONE_OT_export_preset(Operator):
-    """Export current Poly Gone optimization settings to a JSON preset file"""
+    """Save your current settings to a file"""
 
     bl_idname = "poly_gone.export_preset"
-    bl_label = "Export Preset JSON"
+    bl_label = "Save Settings"
     bl_options = {"REGISTER"}
 
     filepath: StringProperty(
         name="File Path",
-        description="Destination JSON file path for exported preset settings",
+        description="Where to save the settings file",
         subtype="FILE_PATH",
         options={"PATH_SUPPORTS_BLEND_RELATIVE"},
         default="",
@@ -1762,15 +1901,15 @@ class POLYGONE_OT_export_preset(Operator):
 
 
 class POLYGONE_OT_import_preset(Operator):
-    """Import Poly Gone optimization settings from a JSON preset file"""
+    """Load settings from a saved file"""
 
     bl_idname = "poly_gone.import_preset"
-    bl_label = "Import Preset JSON"
+    bl_label = "Load Settings"
     bl_options = {"REGISTER", "UNDO"}
 
     filepath: StringProperty(
         name="File Path",
-        description="Source JSON file path for Poly Gone preset settings",
+        description="The settings file to load",
         subtype="FILE_PATH",
         options={"PATH_SUPPORTS_BLEND_RELATIVE"},
         default="",

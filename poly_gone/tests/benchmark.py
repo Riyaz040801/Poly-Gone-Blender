@@ -275,6 +275,7 @@ def run_benchmark_suite(verbose: bool = True) -> list[BenchmarkCaseResult]:
                 cull_internals=True,
                 engine_mode="ORGANIC",
                 keep_backup=False,
+                max_deviation_pct=5.0,
             ),
             {"min_initial_tris": 5000, "min_reduction_pct": 85.0, "min_quad_ratio": 0.75, "max_err": 10.0},
         ),
