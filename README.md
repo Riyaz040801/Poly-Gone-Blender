@@ -26,7 +26,9 @@ While it works, a box and the cursor show the progress. Press **Esc** to stop.
 ## What it protects
 
 - **Shape:** every result is compared with your original. If it is damaged, your model is left as it was and you are told why.
-- **Rigs:** vertex groups, shape keys, materials and UVs are carried over.
+- **Small and thin parts:** legs, letters and gear teeth are judged by their own size, so they stay straight.
+- **Rigs:** vertex groups, shape keys, materials and UVs are carried over, also after **Join Parts Again**.
+- **Triangle count:** a result never has more triangles than your original.
 - **Thin walls, holes and rims:** when a target is too low to keep the shape, more triangles are used and the panel says so.
 - **Your original:** a copy is kept in a hidden collection. **Restore Original** brings it back.
 
@@ -43,6 +45,7 @@ While it works, a box and the cursor show the progress. Press **Esc** to stop.
 
 - Small models with many holes keep some triangles even with **Easy to Edit**, because turning them all into quads would change the shape.
 - Vertex group weights can shift after a large reduction. The panel tells you when to check them.
+- If you optimize the parts of a split model, small gaps can be left where they meet. The panel tells you.
 - Windows only for now, because the bundled solvers are built for Windows.
 
 ## For developers

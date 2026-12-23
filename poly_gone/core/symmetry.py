@@ -155,6 +155,45 @@ def bisect_for_symmetry(
     return tuple(applied)
 
 
+def _snap_rounded_corners(bm: bmesh.types.BMesh, axes: Iterable[str], weld_dist: float) -> None:
+    """Move border points that a solver pulled off the mirror planes back onto them."""
+    indices = [_AXIS_INDEX[axis] for axis in axes]
+
+    def on_plane(vert: bmesh.types.BMVert) -> bool:
+        return any(abs(vert.co[i]) <= weld_dist for i in indices)
+
+    # Work inward from points that are already in place, so the model's own open borders stay.
+    waiting = [vert for vert in bm.verts if vert.is_boundary and not on_plane(vert)]
+    moved = True
+    while waiting and moved:
+        moved = False
+        for vert in list(waiting):
+            border = [edge for edge in vert.link_edges if edge.is_boundary]
+            if not any(on_plane(edge.other_vert(vert)) for edge in border):
+                continue
+            reach = 0.5 * sum(edge.calc_length() for edge in border) / len(border)
+            near = [i for i in indices if abs(vert.co[i]) <= reach]
+            for i in near:
+                vert.co[i] = 0.0
+            if near:
+                waiting.remove(vert)
+                moved = True
+
+    # A border edge that jumps from one plane to the other cuts off the corner between them.
+    for edge in bm.edges:
+        if not edge.is_boundary:
+            continue
+        a, b = edge.verts
+        if any(max(abs(a.co[i]), abs(b.co[i])) <= weld_dist for i in indices):
+            continue
+        if on_plane(a) and on_plane(b):
+            _, vert, i = min(
+                ((abs(v.co[i]), v, i) for v in (a, b) for i in indices if abs(v.co[i]) > weld_dist),
+                key=lambda move: move[0],
+            )
+            vert.co[i] = 0.0
+
+
 def mirror_and_weld_symmetry(
     bm: bmesh.types.BMesh,
     axes: Iterable[str],
@@ -170,6 +209,9 @@ def mirror_and_weld_symmetry(
 
     if not valid_axes or not bm.verts or not bm.faces:
         return SymmetryReport(axes_applied=(), initial_faces=initial_faces, final_faces=initial_faces)
+
+    start_weld = weld_distance if weld_distance > 0.0 else weld_distance_epsilon(bmesh_bbox_diag(bm))
+    _snap_rounded_corners(bm, valid_axes, start_weld)
 
     identity = Matrix.Identity(4)
     for axis_name in reversed(valid_axes):

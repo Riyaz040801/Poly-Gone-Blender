@@ -32,6 +32,8 @@ GOALS = ("CLEAN_QUADS", "KEEP_FLAT", "ULTRA_LOW")
 LEVELS = ("LOW", "MEDIUM", "HIGH")
 MAX_ERROR_PCT = 2.5
 MAX_FLAT_ERROR_PCT = 0.05
+# Bent legs and thinned arms change the volume long before they reach the shape limit.
+MAX_VOLUME_PCT = 3.0
 
 
 # -- models -----------------------------------------------------------------------------------
@@ -118,12 +120,73 @@ def make_bowl() -> bpy.types.Object:
     return obj
 
 
+def make_chair() -> bpy.types.Object:
+    """Furniture: thin straight legs that are easy to bend."""
+    boxes = [((0.0, 0.0, 0.5), (0.5, 0.5, 0.05)), ((0.0, 0.23, 0.85), (0.5, 0.04, 0.65))]
+    boxes += [((x, y, 0.24), (0.05, 0.05, 0.48)) for x in (-0.22, 0.22) for y in (-0.22, 0.22)]
+    parts = []
+    for location, size in boxes:
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=location)
+        part = bpy.context.object
+        part.scale = size
+        bpy.ops.object.transform_apply(location=True, scale=True)
+        _apply(part, "BEVEL", width=0.012, segments=5)
+        parts.append(part)
+    for part in parts:
+        part.select_set(True)
+    bpy.ops.object.join()
+    obj = bpy.context.object
+    _apply(obj, "SUBSURF", levels=1, subdivision_type="SIMPLE")
+    return obj
+
+
+def make_gear() -> bpy.types.Object:
+    """Wheel with 24 teeth and a round hole: many small flat sides that can turn ragged."""
+    bm = bmesh.new()
+    rim = []
+    for tooth in range(24):
+        for part, radius in ((0.0, 0.8), (0.25, 0.8), (0.35, 1.0), (0.65, 1.0), (0.75, 0.8)):
+            angle = 2.0 * math.pi * (tooth + part) / 24
+            rim.append(bm.verts.new((radius * math.cos(angle), radius * math.sin(angle), 0.0)))
+    top = bmesh.ops.extrude_face_region(bm, geom=[bm.faces.new(rim)])["geom"]
+    bmesh.ops.translate(bm, verts=[v for v in top if isinstance(v, bmesh.types.BMVert)], vec=(0.0, 0.0, 0.3))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    mesh = bpy.data.meshes.new("Gear")
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new("Gear", mesh)
+    bpy.context.collection.objects.link(obj)
+    cutter = _cylinder(0.25, 2.0, (0.0, 0.0, 0.0), vertices=64)
+    _apply(obj, "BOOLEAN", object=cutter, operation="DIFFERENCE")
+    bpy.data.objects.remove(cutter)
+    _apply(obj, "BEVEL", width=0.012, segments=3, limit_method="ANGLE")
+    _apply(obj, "TRIANGULATE")
+    _apply(obj, "SUBSURF", levels=1, subdivision_type="SIMPLE")
+    return obj
+
+
+def make_text() -> bpy.types.Object:
+    """Raised letters: separate thin parts that sit close together."""
+    bpy.ops.object.text_add()
+    text = bpy.context.object
+    text.data.body = "Poly & 8g"
+    text.data.extrude, text.data.bevel_depth, text.data.bevel_resolution = 0.12, 0.015, 2
+    bpy.ops.object.convert(target="MESH")
+    obj = bpy.context.object
+    _apply(obj, "WELD", merge_threshold=1e-5)
+    _apply(obj, "TRIANGULATE")
+    return obj
+
+
 MODELS = {
     "ai_scan": make_ai_scan,
     "bowl": make_bowl,
     "head": make_head,
     "assembly": make_assembly,
     "bracket": make_bracket,
+    "chair": make_chair,
+    "gear": make_gear,
+    "text": make_text,
 }
 
 
@@ -143,7 +206,7 @@ def _import_file(path: Path) -> list[bpy.types.Object]:
 # -- checks -----------------------------------------------------------------------------------
 
 
-def _measure(mesh: bpy.types.Mesh) -> dict[str, int]:
+def _measure(mesh: bpy.types.Mesh) -> dict[str, float]:
     from poly_gone.core._mesh_utils import collect_face_islands, count_bmesh_tris, count_non_manifold_edges
 
     bm = bmesh.new()
@@ -154,6 +217,8 @@ def _measure(mesh: bpy.types.Mesh) -> dict[str, int]:
             "parts": len(collect_face_islands(bm)),
             "broken": count_non_manifold_edges(bm),
             "materials": len({f.material_index for f in bm.faces}),
+            "open": sum(e.is_boundary for e in bm.edges),
+            "volume": bm.calc_volume(signed=True),
         }
     finally:
         bm.free()
@@ -192,6 +257,10 @@ def _run_case(name: str, obj: bpy.types.Object, goal: str, level: str, may_keep:
         problems.append("triangles were added")
     if after["broken"] > before["broken"]:
         problems.append("broken edges were added")
+    if before["open"] == 0 and after["open"]:
+        problems.append(f"{after['open']} open edges in a closed model")
+    if before["open"] == 0 and abs(after["volume"] - before["volume"]) > abs(before["volume"]) * MAX_VOLUME_PCT / 100.0:
+        problems.append(f"volume went from {before['volume']:.4g} to {after['volume']:.4g}")
     if after["materials"] != before["materials"]:
         problems.append(f"materials went from {before['materials']} to {after['materials']}")
     if not may_keep and after["parts"] != before["parts"]:

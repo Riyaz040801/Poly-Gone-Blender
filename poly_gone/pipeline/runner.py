@@ -41,7 +41,7 @@ from ..core.classify import ClassifyConfig, MeshZoneClassification, classify_bme
 from ..core.occlusion import OcclusionConfig, OcclusionReport, cull_occluded_bmesh
 from ..core.remesh_hardsurface import HardSurfaceConfig, remesh_hardsurface_bmesh
 from ..core.repair import RepairConfig, RepairReport, repair_bmesh
-from ..core.result_gate import DEFAULT_MAX_ERROR_PCT, ResultVerdict, evaluate_result
+from ..core.result_gate import DEFAULT_MAX_ERROR_PCT, ResultVerdict, evaluate_result, match_face_sides
 from ..core.simplify import decimate_collapse_bmesh
 from ..core.symmetry import (
     SymmetryConfig,
@@ -91,6 +91,11 @@ _MAX_KDTREE_REF_TRIS = 250_000
 _MIN_FLAT_REGION_RATIO = 0.01
 # QuadLoom refuses larger inputs. More input would not help: it lays out new faces anyway.
 _MAX_QUADLOOM_INPUT_TRIS = 120_000
+# Easy to Edit keeps a boxy part's own sides when that gives mostly quads and few enough faces.
+_MIN_PANEL_QUAD_RATIO = 0.7
+_MAX_PANEL_TARGET_FACTOR = 1.5
+# Every face of a rounded model this light is a shape of its own. QuadLoom only makes it heavier.
+_MIN_ROUND_INPUT_TRIS = 2_000
 _MAX_QUAD_CORNER_RAD = math.radians(160.0)
 _MAX_QUADLOOM_RETRIES = 2
 _MAX_RETRY_SOLVE_SEC = 30.0
@@ -138,6 +143,7 @@ class OptimizePipelineConfig:
     overlay_proxy_max_tris: int = 250_000
     topology_goal: str = "LEGACY"
     quality_level: str = "MEDIUM"
+    source_tris: int = 0  # Set by the session: no result may have more triangles than this.
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +407,12 @@ def restore_original_object(
             del target_obj[SPLIT_COLLECTION_PROP_KEY]
 
     return True
+
+
+def _read_poly_sizes(mesh: bpy.types.Mesh) -> np.ndarray:
+    sizes = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    return sizes
 
 
 def _count_mesh_tris(mesh: bpy.types.Mesh) -> int:
@@ -1166,6 +1178,19 @@ def _make_temp_mesh_from_bmesh(
     return mesh
 
 
+def _material_border_verts(bm: bmesh.types.BMesh) -> list[int]:
+    """Return the vertices where two materials meet."""
+    bm.verts.index_update()
+    return sorted(
+        {
+            vert.index
+            for edge in bm.edges
+            if len(edge.link_faces) > 1 and len({f.material_index for f in edge.link_faces}) > 1
+            for vert in edge.verts
+        }
+    )
+
+
 def _run_delimited_decimate_modifier_on_bmesh(
     context: bpy.types.Context,
     bm: bmesh.types.BMesh,
@@ -1185,9 +1210,19 @@ def _run_delimited_decimate_modifier_on_bmesh(
     tmp_obj = bpy.data.objects.new("_PolyGone_UltraLow_Tmp", tmp_mesh)
     new_mesh: bpy.types.Mesh | None = None
     try:
+        border = _material_border_verts(bm) if delimit_materials else []
+        if border:
+            # The modifier ignores materials when it collapses edges, so make their borders costly.
+            # Any vertex groups here are only leftovers: the real ones are carried over at the end.
+            while len(bm.verts.layers.deform):
+                bm.verts.layers.deform.remove(bm.verts.layers.deform[0])
         bm.to_mesh(tmp_mesh)
         tmp_mesh.update()
         context.scene.collection.objects.link(tmp_obj)
+        if border:
+            group = tmp_obj.vertex_groups.new(name="PG_Free")
+            group.add(range(len(tmp_mesh.vertices)), 1.0, "REPLACE")
+            group.add(border, 0.0, "REPLACE")
 
         delimit: set[str] = set()
         if lock_features:
@@ -1207,6 +1242,9 @@ def _run_delimited_decimate_modifier_on_bmesh(
             if hasattr(mod, "use_collapse_triangulate"):
                 mod.use_collapse_triangulate = False
             mod.delimit = delimit
+            if border:
+                mod.vertex_group = "PG_Free"
+                mod.vertex_group_factor = 1000.0
 
             depsgraph = context.evaluated_depsgraph_get()
             depsgraph.update()
@@ -1237,6 +1275,8 @@ def _run_delimited_decimate_modifier_on_bmesh(
 
         bm.clear()
         bm.from_mesh(tmp_obj.data)
+        if border and len(bm.verts.layers.deform):
+            bm.verts.layers.deform.remove(bm.verts.layers.deform[0])
         bm.normal_update()
         return len(bm.faces) > 0
     except Exception:
@@ -1274,14 +1314,16 @@ def _max_allowed_error_pct(cfg: OptimizePipelineConfig) -> float:
 
 def _check_candidate(
     solver: str,
-    target_quads: int,
     ref_bm: bmesh.types.BMesh,
     cand_bm: bmesh.types.BMesh,
     cfg: OptimizePipelineConfig,
     warnings: list[str],
 ) -> bool:
     """Run the shared quality gate on one solver candidate, recording why it was refused."""
-    verdict = evaluate_result(ref_bm, cand_bm, _max_allowed_error_pct(cfg), target_quads * 2)
+    match_face_sides(ref_bm, cand_bm)
+    verdict = evaluate_result(
+        ref_bm, cand_bm, _max_allowed_error_pct(cfg), cfg.source_tris, cfg.topology_goal.upper() != "LEGACY"
+    )
     if not verdict.ok:
         warnings.append(f"{solver} result not used: " + "; ".join(verdict.reasons))
     return verdict.ok
@@ -1297,6 +1339,8 @@ def _start_quadloom_job_for_bmesh(
     warnings: list[str] = []
     if not is_quadloom_available():
         return (None, None, 0, 0, ["quadloom_native or bundled Python is unavailable."])
+    if count_bmesh_tris(bm) < _MIN_ROUND_INPUT_TRIS and not _split_by_flatness(bm)[0]:
+        return (None, None, 0, 0, [])
 
     safe_target_quads = max(12, int(target_quads))
     if count_bmesh_tris(bm) > _MAX_QUADLOOM_INPUT_TRIS:
@@ -1425,7 +1469,7 @@ def _evaluate_and_apply_quadloom_result(
             cand_bm.free()
             cand_bm = None
             return (None, warnings, error_pct)
-        if not _check_candidate("QuadLoom", target_quads, ref_bm, cand_bm, cfg, warnings):
+        if not _check_candidate("QuadLoom", ref_bm, cand_bm, cfg, warnings):
             cand_bm.free()
             cand_bm = None
             return (None, warnings, error_pct)
@@ -1515,6 +1559,60 @@ def _is_well_shaped_quad(face: bmesh.types.BMFace) -> bool:
     return True
 
 
+def _pair_into_quads(bm: bmesh.types.BMesh) -> None:
+    """Split many-sided faces and join the triangles into well shaped quads."""
+    bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 4])
+    bmesh.ops.join_triangles(
+        bm,
+        faces=bm.faces[:],
+        cmp_seam=True,
+        cmp_sharp=True,
+        cmp_materials=True,
+        angle_face_threshold=math.radians(25.0),
+        angle_shape_threshold=math.pi,
+    )
+    bad_quads = [f for f in bm.faces if len(f.verts) == 4 and not _is_well_shaped_quad(f)]
+    bmesh.ops.triangulate(bm, faces=bad_quads)
+    bm.normal_update()
+
+
+def _merge_flat_faces(bm: bmesh.types.BMesh) -> None:
+    run_planar_dissolve_bmesh(
+        bm,
+        angle_limit_rad=math.radians(1.0),
+        delimit_sharp=True,
+        delimit_seam=True,
+        delimit_materials=True,
+    )
+
+
+def _solve_with_panels(
+    bm: bmesh.types.BMesh,
+    ref_bm: bmesh.types.BMesh,
+    cfg: OptimizePipelineConfig,
+    target_tris: int,
+    warnings: list[str],
+) -> bool:
+    """Rebuild boxy parts from their own flat sides, so every straight edge stays straight."""
+    work_bm = bm.copy()
+    try:
+        _merge_flat_faces(work_bm)
+        _pair_into_quads(work_bm)
+        tris = count_bmesh_tris(work_bm)
+        quads = sum(len(f.verts) == 4 for f in work_bm.faces)
+        if quads < len(work_bm.faces) * _MIN_PANEL_QUAD_RATIO or tris > max(
+            target_tris * _MAX_PANEL_TARGET_FACTOR, count_bmesh_tris(ref_bm) * 0.5
+        ):
+            return False
+        if not _check_candidate("Flat sides", ref_bm, work_bm, cfg, warnings):
+            return False
+        bm.clear()
+        _append_bmesh(bm, work_bm)
+        return True
+    finally:
+        work_bm.free()
+
+
 def _simplify_into_quads(
     bm: bmesh.types.BMesh,
     ref_bm: bmesh.types.BMesh,
@@ -1536,20 +1634,8 @@ def _simplify_into_quads(
                 _run_delimited_decimate_modifier_on_bmesh(
                     bpy.context, work_bm, target_tris=budget, lock_features=cfg.lock_features
                 )
-            bmesh.ops.triangulate(work_bm, faces=[f for f in work_bm.faces if len(f.verts) > 4])
-            bmesh.ops.join_triangles(
-                work_bm,
-                faces=work_bm.faces[:],
-                cmp_seam=True,
-                cmp_sharp=True,
-                cmp_materials=True,
-                angle_face_threshold=math.radians(25.0),
-                angle_shape_threshold=math.pi,
-            )
-            bad_quads = [f for f in work_bm.faces if len(f.verts) == 4 and not _is_well_shaped_quad(f)]
-            bmesh.ops.triangulate(work_bm, faces=bad_quads)
-            work_bm.normal_update()
-            if _check_candidate("Simplified", 0, ref_bm, work_bm, cfg, warnings):
+            _pair_into_quads(work_bm)
+            if _check_candidate("Simplified", ref_bm, work_bm, cfg, warnings):
                 bm.clear()
                 _append_bmesh(bm, work_bm)
                 return True
@@ -1580,7 +1666,7 @@ def _run_hs_clean_quads_fallback(
             ok_qw, qw_reason = _try_quadwild_backend(work_bm, exe_raw)
             if ok_qw and work_bm.faces:
                 safe_project_bmesh_to_ref(work_bm, ref_bm)
-                if _check_candidate("QuadWild", target_quads, ref_bm, work_bm, cfg, warnings):
+                if _check_candidate("QuadWild", ref_bm, work_bm, cfg, warnings):
                     warnings.extend(transfer_attributes_bvh_from_bmesh(ref_bm, work_bm))
                     bm.clear()
                     _append_bmesh(bm, work_bm)
@@ -1609,7 +1695,7 @@ def _run_hs_clean_quads_fallback(
             warnings.append(qf_reason)
         if backend_name and work_bm.faces:
             safe_project_bmesh_to_ref(work_bm, ref_bm)
-            if _check_candidate("QuadriFlow", target_quads, ref_bm, work_bm, cfg, warnings):
+            if _check_candidate("QuadriFlow", ref_bm, work_bm, cfg, warnings):
                 warnings.extend(transfer_attributes_bvh_from_bmesh(ref_bm, work_bm))
                 bm.clear()
                 _append_bmesh(bm, work_bm)
@@ -1667,7 +1753,7 @@ def _run_organic_clean_quads_sync(
                 warnings.append(qf_reason)
             if backend_name and work_bm.faces:
                 safe_project_bmesh_to_ref(work_bm, ref_bm)
-                if _check_candidate("QuadriFlow", target_quads, ref_bm, work_bm, cfg, warnings):
+                if _check_candidate("QuadriFlow", ref_bm, work_bm, cfg, warnings):
                     warnings.extend(transfer_attributes_bvh_from_bmesh(ref_bm, work_bm))
                     bm.clear()
                     _append_bmesh(bm, work_bm)
@@ -1684,16 +1770,48 @@ def _run_organic_clean_quads_sync(
         ref_bm.free()
 
 
+def _split_by_flatness(bm: bmesh.types.BMesh) -> tuple[set[int], set[int]]:
+    """Return the face indices of parts made mostly of flat sides, and of all other parts."""
+    bm.faces.index_update()
+    flat: set[int] = set()
+    rest: set[int] = set()
+    for island in collect_face_islands(bm):
+        (flat if _island_flat_area_ratio(island) > 0.6 else rest).update(f.index for f in island)
+    bm.faces.ensure_lookup_table()
+    return (flat, rest)
+
+
 def _run_hs_clean_quads_sync(
     bm: bmesh.types.BMesh,
     materials: Any,
     cfg: OptimizePipelineConfig,
     target_quads: int,
 ) -> tuple[str, list[str]]:
-    """Synchronous HS CLEAN_QUADS (used for per-island routing): QuadLoom -> QW -> QF."""
+    """Synchronous HS CLEAN_QUADS: boxy parts from their flat sides, the rest QuadLoom -> QW -> QF."""
     warnings: list[str] = []
+    flat, rest = _split_by_flatness(bm)
+    if flat and rest:
+        flat_bm, rest_bm = _extract_face_subset_bmesh(bm, flat), _extract_face_subset_bmesh(bm, rest)
+        try:
+            flat_share = count_bmesh_tris(flat_bm) / max(1, count_bmesh_tris(bm))
+            names: list[str] = []
+            for part_bm, share in ((flat_bm, flat_share), (rest_bm, 1.0 - flat_share)):
+                name, part_warnings = _run_hs_clean_quads_sync(
+                    part_bm, materials, cfg, max(12, round(target_quads * share))
+                )
+                names.append(name)
+                warnings.extend(part_warnings)
+            bm.clear()
+            _append_bmesh(bm, flat_bm)
+            _append_bmesh(bm, rest_bm)
+            return ("+".join(dict.fromkeys(names)), warnings)
+        finally:
+            flat_bm.free()
+            rest_bm.free()
     ref_bm = bm.copy()
     try:
+        if flat and _solve_with_panels(bm, ref_bm, cfg, target_quads * 2, warnings):
+            return ("PLANAR_QUADS", warnings)
         if _solve_with_quadloom(bm, ref_bm, materials, cfg, target_quads, warnings):
             return ("QUADLOOM", warnings)
 
@@ -1749,12 +1867,13 @@ class OptimizePipelineSession:
             self.cfg = replace(raw_cfg, symmetry_x=False, symmetry_y=False, symmetry_z=False)
         else:
             self.cfg = raw_cfg
-        self.safe_target = max(1, int(self.cfg.target_tris))
 
         if obj.mode == "EDIT":
             obj.update_from_editmode()
 
         self.initial_tris = _count_mesh_tris(obj.data)
+        self.cfg = replace(self.cfg, source_tris=self.initial_tris)
+        self.safe_target = max(1, min(int(self.cfg.target_tris), max(1, self.initial_tris)))
         self._is_dense = self.initial_tris > _MAX_QUADLOOM_INPUT_TRIS
         self.created_backup_for_cancel: bool = False
         self.active_qem_job: SubprocessQEMJob | None = None
@@ -2004,8 +2123,9 @@ class OptimizePipelineSession:
         """Final check on the assembled result, then release the reference mesh."""
         assert self._bm is not None
         assert self._pre_remesh_bm is not None
+        match_face_sides(self._pre_remesh_bm, self._bm)
         verdict: ResultVerdict = evaluate_result(
-            self._pre_remesh_bm, self._bm, _max_allowed_error_pct(self.cfg), self.safe_target
+            self._pre_remesh_bm, self._bm, _max_allowed_error_pct(self.cfg), self.initial_tris, self.topology_goal != "LEGACY"
         )
         self._deviation = verdict.deviation
         solvers = {name for name in self._backend_used.split("+") if name}
@@ -2016,8 +2136,20 @@ class OptimizePipelineSession:
             self._keep_reason = refused[-1].split("; ")[0] if refused else "No clean result was found"
         elif self.topology_goal != "LEGACY" and "NONE" in solvers:
             self._warnings.append("Some parts were left as they were because no clean result was found.")
+        if not self._keep_reason and self.topology_goal != "LEGACY" and not self._is_improvement():
+            self._keep_reason = "It is already as light as it can be without losing its shape"
         self._pre_remesh_bm.free()
         self._pre_remesh_bm = None
+
+    def _is_improvement(self) -> bool:
+        """Return False when the result is neither lighter nor tidier than the original."""
+        assert self._bm is not None
+        if count_bmesh_tris(self._bm) <= self.initial_tris * 0.95:
+            return True
+        totals = _read_poly_sizes(self.obj.data)
+        old_quads = float(np.count_nonzero(totals == 4)) / max(1, totals.size)
+        new_quads = sum(len(f.verts) == 4 for f in self._bm.faces) / max(1, len(self._bm.faces))
+        return new_quads >= old_quads + 0.2
 
     def _finalize_pending_quadloom_job(self) -> bool:
         """Poll ``self.active_quadloom_job``; return True if still running, False once resolved."""
@@ -2145,7 +2277,7 @@ class OptimizePipelineSession:
                             delimit_seams=True,
                         )
                     enough = budget * 2 >= source_tris or _check_candidate(
-                        "Fewest Faces", 0, self._pre_remesh_bm, work_bm, self.cfg, self._warnings
+                        "Fewest Faces", self._pre_remesh_bm, work_bm, self.cfg, self._warnings
                     )
                     if enough:
                         self._bm.clear()
@@ -2249,6 +2381,13 @@ class OptimizePipelineSession:
         # CLEAN_QUADS goal cascade.
         if self.mode == "HARD_SURFACE":
             self._engine_used = "HARD_SURFACE"
+            if _split_by_flatness(self._bm)[0]:
+                self._backend_used, w_list = _run_hs_clean_quads_sync(
+                    self._bm, materials, self.cfg, target_quads
+                )
+                self._warnings.extend(w_list)
+                self._measure_and_gate()
+                return False
             if self._launch_quadloom(target_quads):
                 if self._use_subprocess_qem:
                     return True
@@ -2470,8 +2609,8 @@ class OptimizePipelineSession:
 
     def _commit_and_build_report(self) -> None:
         assert self._bm is not None
-        if not self._bm.faces and self.initial_tris > 0 and not self._keep_reason:
-            self._keep_reason = "Nothing would be left"
+        if not self._bm.faces and not self._keep_reason:
+            self._keep_reason = "Nothing would be left" if self.initial_tris > 0 else "It has no faces"
         carry_plan = None
         if not self._keep_reason:
             carry_plan = plan_carry_over(self.obj, self._bm, _max_allowed_error_pct(self.cfg))

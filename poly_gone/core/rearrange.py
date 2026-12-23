@@ -27,6 +27,7 @@ from .remesh_organic import (
     _project_verts_to_bvh,
     safe_project_bmesh_to_ref,
 )
+from .result_gate import evaluate_result
 from .topology_metrics import (
     TopologyMetrics,
     _bmesh_all_verts_finite,
@@ -53,6 +54,7 @@ _SMOOTH_REFLOW_FACTOR = 0.4
 
 
 _MAX_QUADLOOM_INPUT_TRIS = 120_000
+_MAX_GROWTH = 2.0  # "About the same number of faces" allows no more than this.
 
 
 @dataclass(frozen=True, slots=True)
@@ -956,6 +958,33 @@ def _run_smooth_reflow(
             work_bm.free()
 
 
+def _find_damage(
+    cand_mesh: bpy.types.Mesh,
+    originals: list[bpy.types.Mesh],
+    max_error_pct: float,
+    max_tris: int,
+) -> str:
+    """Return why ``cand_mesh`` must not be used, or an empty string if it matches an original.
+
+    New faces may follow either the current model or the more detailed backup it was made from.
+    """
+    reason = ""
+    ref_bm, cand_bm = bmesh.new(), bmesh.new()
+    try:
+        cand_bm.from_mesh(cand_mesh)
+        for original in originals:
+            ref_bm.clear()
+            ref_bm.from_mesh(original)
+            verdict = evaluate_result(ref_bm, cand_bm, max_error_pct, max_tris)
+            if verdict.ok:
+                return ""
+            reason = reason or verdict.reasons[0]
+    finally:
+        ref_bm.free()
+        cand_bm.free()
+    return reason
+
+
 def _commit_candidate_mesh(
     obj: bpy.types.Object,
     cand_mesh: bpy.types.Mesh,
@@ -1224,8 +1253,17 @@ def rearrange_mesh_object(
             )
 
         _emit_progress(progress_cb, 0.90, "Committing rearranged mesh")
-        reasons, carry_warnings = _commit_candidate_mesh(obj, cand_mesh, cfg.max_deviation_pct)
-        warnings.extend(carry_warnings)
+        reasons: list[str] = []
+        max_tris = max(int(input_tris * _MAX_GROWTH), cfg.target_faces * 4)
+        if _count_mesh_tris(cand_mesh) > max_tris:
+            reasons = ["It is too simple to rebuild without adding many faces"]
+        elif mode_used == "CLEAN_QUADS":
+            originals = [cur_ref_mesh] if backup_ref_mesh is None else [cur_ref_mesh, backup_ref_mesh]
+            damage = _find_damage(cand_mesh, originals, cfg.max_deviation_pct, max_tris)
+            reasons = [damage] if damage else []
+        if not reasons:
+            reasons, carry_warnings = _commit_candidate_mesh(obj, cand_mesh, cfg.max_deviation_pct)
+            warnings.extend(carry_warnings)
         if reasons:
             warnings.append(f"{obj.name} was not changed. {reasons[0]}")
             return RearrangeReport(

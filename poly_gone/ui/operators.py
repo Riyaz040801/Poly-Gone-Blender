@@ -1327,7 +1327,8 @@ class POLYGONE_OT_rearrange_topo(_ShowsProgress, Operator):
     def _make_session(self, context: bpy.types.Context, obj: bpy.types.Object) -> Any:
         self._initial_tris = _count_mesh_tris_fast(obj)
         self._obj_name = obj.name
-        return BackgroundSession(context, obj, self._make_config(context))
+        keep_backup = context.scene.poly_gone.keep_backup
+        return BackgroundSession(context, obj, self._make_config(context), keep_backup=keep_backup)
 
     def _finish_session(self, context: bpy.types.Context, session: Any) -> set[str]:
         return self._show_report(context, bpy.data.objects[self._obj_name], session.report)
@@ -1337,6 +1338,7 @@ class POLYGONE_OT_rearrange_topo(_ShowsProgress, Operator):
         if obj is None:
             self.report({"WARNING"}, "Select a Mesh object to rearrange")
             return {"CANCELLED"}
+        _ensure_backup_if_enabled(context, obj)
         self._initial_tris = _count_mesh_tris_fast(obj)
         return self._show_report(context, obj, rearrange_mesh_object(context, obj, self._make_config(context)))
 
@@ -1367,7 +1369,6 @@ class POLYGONE_OT_rearrange_topo(_ShowsProgress, Operator):
                 self.report({"WARNING"}, f"Rearrange Topo kept original mesh for {obj.name}")
             return {"CANCELLED"}
 
-        _push_undo_safe("Poly Gone Rearrange Topo")
         after = report.after_metrics
         val4_str = "N/A" if after.val4_ratio is None else f"{after.val4_ratio * 100.0:.1f}%"
         self.report(

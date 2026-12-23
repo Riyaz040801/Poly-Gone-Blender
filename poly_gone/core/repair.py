@@ -158,8 +158,7 @@ def _try_manifold_union_or_clean(bm: bmesh.types.BMesh, force_watertight: bool) 
         _append_bmesh_triangles(bm, out_verts, out_tris)
         for s_verts, s_tris in preserved_open_islands:
             _append_bmesh_triangles(bm, s_verts, s_tris)
-        if bm.faces:
-            bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        _make_normals_consistent(bm)
         transfer_material_indices(ref_bm, bm)
         bm.normal_update()
         return True
@@ -167,6 +166,39 @@ def _try_manifold_union_or_clean(bm: bmesh.types.BMesh, force_watertight: bool) 
         return False
     finally:
         ref_bm.free()
+
+
+def _remove_duplicate_faces(bm: bmesh.types.BMesh) -> int:
+    """Delete faces that sit on exactly the same corners as another face."""
+    seen: set[frozenset[bmesh.types.BMVert]] = set()
+    extra: list[bmesh.types.BMFace] = []
+    for face in bm.faces:
+        corners = frozenset(face.verts)
+        if corners in seen:
+            extra.append(face)
+        seen.add(corners)
+    if extra:
+        bmesh.ops.delete(bm, geom=extra, context="FACES_ONLY")
+    return len(extra)
+
+
+def _make_normals_consistent(bm: bmesh.types.BMesh) -> None:
+    """Point the faces of closed parts outward, and give open parts one consistent side.
+
+    An open sheet has no outside, so it keeps the side most of its area already faced.
+    """
+    bm.normal_update()
+    before = {face: face.normal.copy() for face in bm.faces}
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    turned: list[bmesh.types.BMFace] = []
+    for island in collect_face_islands(bm):
+        if all(len(edge.link_faces) > 1 for face in island for edge in face.edges):
+            continue
+        if sum(face.normal.dot(before[face]) * face.calc_area() for face in island) < 0.0:
+            turned.extend(island)
+    if turned:
+        bmesh.ops.reverse_faces(bm, faces=turned)
+    bm.normal_update()
 
 
 def repair_bmesh(bm: bmesh.types.BMesh, config: RepairConfig | None = None) -> RepairReport:
@@ -216,6 +248,7 @@ def repair_bmesh(bm: bmesh.types.BMesh, config: RepairConfig | None = None) -> R
         if post_weld_degen:
             removed_degen += len(post_weld_degen)
             bmesh.ops.delete(bm, geom=post_weld_degen, context="FACES")
+        removed_degen += _remove_duplicate_faces(bm)
 
         # 3. Purge tiny floating debris islands (never deleting the largest island or open-cut parts).
         purged_debris_faces = 0
@@ -251,8 +284,7 @@ def repair_bmesh(bm: bmesh.types.BMesh, config: RepairConfig | None = None) -> R
             bmesh.ops.split_edges(bm, edges=fin_edges)
 
         # 5. Recalculate consistent outward normals per component.
-        if bm.faces:
-            bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        _make_normals_consistent(bm)
 
         # 6. Fill boundary holes (tiny pinholes by default; up to 4096 edges when force_watertight=True).
         filled_holes = 0
@@ -264,7 +296,7 @@ def repair_bmesh(bm: bmesh.types.BMesh, config: RepairConfig | None = None) -> R
                 bmesh.ops.holes_fill(bm, edges=boundary_edges, sides=hole_sides)
                 filled_holes = max(0, len(bm.faces) - before_faces)
                 if filled_holes > 0:
-                    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+                    _make_normals_consistent(bm)
 
         # 7. Optional Manifold boolean union across multiple closed shells / forced watertight pass.
         manifold_repaired = False

@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import math
 from typing import Any, Iterable, TypeVar
 
+import bmesh
 import bpy
 from mathutils import Matrix, Vector
+from mathutils.kdtree import KDTree
 import numpy as np
 
 from ._mesh_utils import ensure_single_user_mesh, temporary_object_mode
+from .carry_over import is_rigged, plan_carry_over, write_mesh_with_carry_over
 from .classify import ClassifyConfig
 
 _T = TypeVar("_T")
@@ -1003,6 +1007,33 @@ def _off_thread(fn: Callable[..., _T], *args: Any) -> Generator[None, None, _T]:
                 yield
 
 
+@contextmanager
+def _rest_shape(obj: bpy.types.Object) -> Iterator[bool]:
+    """Show ``obj`` unposed and without shape keys, and yield whether bones move it.
+
+    Joining the parts gives the rig back, so a pose left in the parts would be applied twice.
+    """
+    rigs = [mod.object for mod in obj.modifiers if mod.type == "ARMATURE" and mod.object is not None]
+    if obj.parent is not None and obj.parent.type == "ARMATURE" and is_rigged(obj):
+        rigs.append(obj.parent)
+    armatures = list({rig.data.name_full: rig.data for rig in rigs}.values())
+    poses = [data.pose_position for data in armatures]
+    only_key, key_index = obj.show_only_shape_key, obj.active_shape_key_index
+    try:
+        for data in armatures:
+            data.pose_position = "REST"
+        if obj.data.shape_keys is not None:
+            obj.show_only_shape_key = True
+            obj.active_shape_key_index = 0
+        yield bool(rigs)
+    finally:
+        for data, pose in zip(armatures, poses):
+            data.pose_position = pose
+        if obj.data.shape_keys is not None:
+            obj.show_only_shape_key = only_key
+            obj.active_shape_key_index = key_index
+
+
 def iter_separate_mesh_object(
     context: bpy.types.Context,
     obj: bpy.types.Object,
@@ -1043,13 +1074,16 @@ def iter_separate_mesh_object(
 
         # Evaluate modifiers on a temporary mesh copy BEFORE mutating backups.
         if cfg.apply_modifiers and len(obj.modifiers) > 0:
-            depsgraph = context.evaluated_depsgraph_get()
-            eval_obj = obj.evaluated_get(depsgraph)
-            work_mesh = bpy.data.meshes.new_from_object(
-                eval_obj,
-                preserve_all_data_layers=True,
-                depsgraph=depsgraph,
-            )
+            with _rest_shape(obj) as has_bones:
+                depsgraph = context.evaluated_depsgraph_get()
+                depsgraph.update()
+                work_mesh = bpy.data.meshes.new_from_object(
+                    obj.evaluated_get(depsgraph),
+                    preserve_all_data_layers=True,
+                    depsgraph=depsgraph,
+                )
+            if has_bones:
+                warnings.append("The parts are in the rest pose. Join Parts Again brings the bones back.")
         else:
             work_mesh = obj.data.copy()
 
@@ -1346,6 +1380,85 @@ def iter_separate_mesh_object(
         )
 
 
+def _find_split_source(parts: list[bpy.types.Object]) -> bpy.types.Object | None:
+    """Return the hidden original when all ``parts`` were split from it."""
+    names = {part.get(SPLIT_SOURCE_PROP_KEY) for part in parts}
+    name = names.pop() if len(names) == 1 else None
+    source = bpy.data.objects.get(name) if isinstance(name, str) else None
+    if source is None or source.type != "MESH" or source in parts or not len(source.data.polygons):
+        return None
+    return source
+
+
+def _weld_cut_borders(bm: bmesh.types.BMesh, source_mesh: bpy.types.Mesh) -> None:
+    """Join the parts again where they were cut, but not where the original was already open."""
+    border = [v for v in bm.verts if v.is_boundary]
+    if not border:
+        return
+    corners = np.array([v.co[:] for v in border])
+    reach = max(float(np.linalg.norm(corners.max(axis=0) - corners.min(axis=0))) * 1e-6, 1e-7)
+    tree = KDTree(len(source_mesh.vertices))
+    for vert in source_mesh.vertices:
+        tree.insert(vert.co, vert.index)
+    tree.balance()
+    cut = [v for v in border if len(tree.find_range(v.co, reach)) < 2]
+    bmesh.ops.remove_doubles(bm, verts=cut, dist=reach)
+
+
+def _rebuild_from_source(
+    merged: bpy.types.Object,
+    source: bpy.types.Object,
+    warnings: list[str],
+) -> bpy.types.Object:
+    """Return a copy of ``source`` that holds the joined faces, with its rig and other data."""
+    to_source = source.matrix_world.inverted_safe() @ merged.matrix_world
+    mesh = merged.data
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.transform(to_source)
+        if to_source.determinant() < 0.0:
+            bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
+        _weld_cut_borders(bm, source.data)
+        plan = plan_carry_over(source, bm, 2.5)
+        if plan is not None:
+            warnings.extend(plan.warnings)
+            warnings.extend(f"{reason}. Check the joined model." for reason in plan.reasons)
+
+        result = source.copy()
+        result.data = source.data.copy()
+        for key in [key for key in result.keys() if key.startswith("poly_gone_")]:
+            del result[key]
+        for mod in [mod for mod in result.modifiers if mod.type != "ARMATURE"]:
+            result.modifiers.remove(mod)  # The parts already include what these did.
+        result.data.materials.clear()
+        for material in mesh.materials:
+            result.data.materials.append(material)
+        for slot in result.material_slots:
+            slot.link = "DATA"
+        write_mesh_with_carry_over(result, bm, plan)
+
+        opened = sum(e.is_boundary for e in bm.edges)
+    finally:
+        bm.free()
+    result.hide_viewport = result.hide_render = False
+    result.use_fake_user = False
+    name, data_name = merged.name, mesh.name
+    bpy.data.objects.remove(merged)
+    bpy.data.meshes.remove(mesh)
+    result.name, result.data.name = name, data_name
+
+    source_edges = np.empty(len(source.data.loops), dtype=np.int32)
+    source.data.loops.foreach_get("edge_index", source_edges)
+    was_open = int(np.count_nonzero(np.bincount(source_edges) == 1))
+    if was_open == 0 and opened > 0:
+        warnings.append(
+            f"Small gaps are left where the parts meet ({opened:,} open edges). "
+            "For a closed model, optimize it whole instead of in parts."
+        )
+    return result
+
+
 def _resolve_merge_inputs(
     collection_or_objects: bpy.types.Collection | Iterable[bpy.types.Object],
 ) -> tuple[list[bpy.types.Object], list[str], str]:
@@ -1631,6 +1744,11 @@ def merge_separated_parts(
 
     merged_obj = bpy.data.objects.new(resolved_target, merged_mesh)
     merged_obj.matrix_world = target_matrix
+    source = _find_split_source(parts)
+    if source is not None and abs(source.matrix_world.determinant()) > 1e-12:
+        merged_obj = _rebuild_from_source(merged_obj, source, warnings)
+    elif source is None and any(part.get(SPLIT_SOURCE_PROP_KEY) for part in parts):
+        warnings.append("The original model is gone, so bones, shape keys, and vertex groups were not restored.")
     if inferred_base:
         merged_obj["poly_gone_merged_from"] = inferred_base
 

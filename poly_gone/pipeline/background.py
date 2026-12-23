@@ -58,6 +58,16 @@ def _mesh_fingerprint(mesh: bpy.types.Mesh) -> tuple[int, int, str]:
     return (len(mesh.vertices), len(mesh.polygons), digest.hexdigest())
 
 
+def _read_when_free(path: Path) -> bytes:
+    """Read ``path``, waiting a moment if a virus scanner still holds the new file."""
+    for _ in range(20):
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            time.sleep(0.1)
+    return path.read_bytes()
+
+
 class BackgroundSession:
     """One job in a hidden Blender, stepped like ``OptimizePipelineSession``.
 
@@ -256,7 +266,7 @@ class BackgroundSession:
 
     def _apply_result(self, obj: bpy.types.Object) -> str:
         # Written by our own worker into a private temporary folder.
-        result = pickle.loads((self._folder / "result.pkl").read_bytes())
+        result = pickle.loads(_read_when_free(self._folder / "result.pkl"))
         if result["error"]:
             return self._fail(result["error"])
         if result["changed"]:
