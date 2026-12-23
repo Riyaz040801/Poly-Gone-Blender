@@ -1903,16 +1903,17 @@ class TestPolyGonePhase6(unittest.TestCase):
         bpy.ops.object.modifier_apply(modifier=dense.name)
         ref_mesh = plate.data.copy()
         try:
-            rep = run_optimize_pipeline(
-                bpy.context,
-                plate,
-                OptimizePipelineConfig(
-                    target_tris=1400,
-                    engine_mode="HARD_SURFACE",
-                    topology_goal="CLEAN_QUADS",
-                    keep_backup=True,
-                ),
-            )
+            with mock.patch("poly_gone.pipeline.runner._solve_with_loops", return_value=False):
+                rep = run_optimize_pipeline(
+                    bpy.context,
+                    plate,
+                    OptimizePipelineConfig(
+                        target_tris=1400,
+                        engine_mode="HARD_SURFACE",
+                        topology_goal="CLEAN_QUADS",
+                        keep_backup=True,
+                    ),
+                )
             self.assertEqual(rep.topology_goal, "CLEAN_QUADS")
             self.assertEqual(rep.backend_used, "QUADLOOM")
             self.assertGreaterEqual(rep.quad_ratio, 0.90)
@@ -2180,7 +2181,11 @@ class TestPolyGonePhase7(unittest.TestCase):
         settings.quality_level = "MEDIUM"
         settings.topology_goal = "CLEAN_QUADS"
         # Every solver damages this part. Without the last resort there is no good result left.
-        with mock.patch("poly_gone.pipeline.runner._simplify_into_quads", return_value=False):
+        runner = "poly_gone.pipeline.runner."
+        with (
+            mock.patch(runner + "_solve_with_loops", return_value=False),
+            mock.patch(runner + "_simplify_into_quads", return_value=False),
+        ):
             self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
         opt = bpy.context.scene.poly_gone_opt
         self.assertLessEqual(opt.max_error_pct, 2.5)
@@ -2414,7 +2419,8 @@ class TestPolyGonePhase7(unittest.TestCase):
                 self.assertGreater(opt.quad_ratio, 20.0)
 
     def test_flatness_is_judged_by_area(self) -> None:
-        runner = importlib.import_module("poly_gone.pipeline.runner")
+        from poly_gone.core._mesh_utils import island_flat_area_ratio
+
         shapes = {"bracket": self._make_bracket()}
         bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=48)
         shapes["ball"] = bpy.context.object
@@ -2422,7 +2428,7 @@ class TestPolyGonePhase7(unittest.TestCase):
         for name, obj in shapes.items():
             bm = bmesh.new()
             bm.from_mesh(obj.data)
-            ratios[name] = runner._island_flat_area_ratio(list(bm.faces))
+            ratios[name] = island_flat_area_ratio(list(bm.faces))
             bm.free()
         self.assertGreater(ratios["bracket"], 0.75)
         self.assertLess(ratios["ball"], 0.1)
@@ -2928,6 +2934,90 @@ class TestPolyGonePhase7(unittest.TestCase):
             for index in poly.vertices:
                 z = obj.data.vertices[index].co.z
                 self.assertGreater(z if poly.material_index else -z, -0.02)
+
+    def test_loops_of_the_model_are_kept(self) -> None:
+        """Rings stay rings: only quads, four edges at every point, points on the old surface."""
+        for goal in ("CLEAN_QUADS", "KEEP_FLAT"):
+            with self.subTest(goal=goal):
+                bpy.ops.mesh.primitive_torus_add(major_segments=96, minor_segments=48)
+                obj = bpy.context.object
+                settings = bpy.context.scene.poly_gone
+                settings.topology_goal, settings.quality_level = goal, "LOW"
+                self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
+                opt = bpy.context.scene.poly_gone_opt
+                self.assertFalse(opt.kept_original, opt.keep_reason)
+                self.assertEqual(opt.backend_used, "LOOPS")
+                self.assertLess(len(obj.data.polygons), 96 * 48 * 0.25)
+                self.assertTrue(all(len(p.vertices) == 4 for p in obj.data.polygons))
+                self.assertEqual(len(obj.data.edges), len(obj.data.vertices) * 2)
+                for vert in obj.data.vertices:
+                    ring = math.hypot(vert.co.x, vert.co.y) - 1.0
+                    self.assertAlmostEqual(math.hypot(ring, vert.co.z), 0.25, places=4)
+
+    def test_triangulated_grid_gets_its_quads_back(self) -> None:
+        from poly_gone.core.loop_reduce import recover_quads
+
+        bm = bmesh.new()
+        bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=1.0)
+        bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) == 4])
+        recover_quads(bm)
+        self.assertGreater(sum(len(f.verts) == 4 for f in bm.faces), 32 * 14 * 0.9)
+        bm.free()
+
+    def test_loop_removal_keeps_uvs_colors_and_materials(self) -> None:
+        from poly_gone.core.loop_reduce import reduce_loops
+
+        bm = bmesh.new()
+        bmesh.ops.create_grid(bm, x_segments=40, y_segments=40, size=1.0)
+        uv, weight = bm.loops.layers.uv.new("UVMap"), bm.verts.layers.float.new("Weight")
+        for vert in bm.verts:
+            vert.co.z = 0.2 * math.sin(vert.co.x * 3.0)
+            vert[weight] = vert.co.x
+        for face in bm.faces:
+            face.material_index = int(face.calc_center_median().y > 0.0)
+            for loop in face.loops:
+                loop[uv].uv = loop.vert.co.xy
+        self.assertTrue(reduce_loops(bm, 400))
+        self.assertLessEqual(sum(len(f.verts) - 2 for f in bm.faces), 400)
+        self.assertEqual({f.material_index for f in bm.faces}, {0, 1})
+        for face in bm.faces:
+            side = 1.0 if face.material_index else -1.0
+            for loop in face.loops:
+                self.assertLess((loop[uv].uv - loop.vert.co.xy).length, 1e-5)
+                self.assertAlmostEqual(loop.vert[weight], loop.vert.co.x, places=5)
+                self.assertGreater(loop.vert.co.y * side, -1e-4)
+        bm.free()
+
+    def test_flat_side_with_holes_has_no_fans(self) -> None:
+        obj = self._make_bracket()
+        mod = obj.modifiers.new("Tri", "TRIANGULATE")
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+        settings = bpy.context.scene.poly_gone
+        settings.topology_goal, settings.quality_level = "CLEAN_QUADS", "MEDIUM"
+        self.assertEqual(bpy.ops.poly_gone.optimize_budget(), {"FINISHED"})
+        opt = bpy.context.scene.poly_gone_opt
+        self.assertFalse(opt.kept_original, opt.keep_reason)
+        edges_at = [0] * len(obj.data.vertices)
+        for edge in obj.data.edges:
+            for index in edge.vertices:
+                edges_at[index] += 1
+        self.assertLessEqual(max(edges_at), 7)
+
+    def test_refused_loops_do_not_repeat_forever(self) -> None:
+        runner = importlib.import_module("poly_gone.pipeline.runner")
+        bm = bmesh.new()
+        bmesh.ops.create_cube(bm, size=1.0)
+        bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=20, use_grid_fill=True)
+        ref_bm, tries, check = bm.copy(), [], runner._check_candidate
+        runner._check_candidate = lambda *args: bool(tries.append(1)) or len(tries) > 50
+        try:
+            cfg = runner.OptimizePipelineConfig(topology_goal="CLEAN_QUADS", target_tris=2000)
+            self.assertFalse(runner._solve_with_loops(bm, ref_bm, cfg, 2000, []))
+        finally:
+            runner._check_candidate = check
+            bm.free()
+            ref_bm.free()
+        self.assertLess(len(tries), 5)
 
 
 def main() -> None:

@@ -32,6 +32,16 @@ While it works, a box and the cursor show the progress. Press **Esc** to stop.
 - **Thin walls, holes and rims:** when a target is too low to keep the shape, more triangles are used and the panel says so.
 - **Your original:** a copy is kept in a hidden collection. **Restore Original** brings it back.
 
+## How the faces are laid out
+
+| Model | Layout |
+| :-- | :-- |
+| **Characters, bottles, rings, balls** | Whole edge loops are removed, so the rings around arms, legs and necks stay |
+| **Machines, furniture, STL files** | Every flat side becomes one face. Holes and bevels stay clean strips |
+| **Scans and sculpts** | They have no loops to follow, so a new grid of four-sided faces is drawn |
+
+This is for **Easy to Edit** and **Clean Flat Faces**. **Fewest Faces** uses triangles and ignores the layout.
+
 ## Other tools
 
 - **Check Model** and **Check View** find problems and mark them on the model.
@@ -43,7 +53,8 @@ While it works, a box and the cursor show the progress. Press **Esc** to stop.
 
 ## Known limits
 
-- Small models with many holes keep some triangles even with **Easy to Edit**, because turning them all into quads would change the shape.
+- Flat sides with holes become one face with many corners, also with **Easy to Edit**. That is fine for hard objects, but add your own cuts before you bend or subdivide them.
+- When the loops of a model cannot be followed without changing its shape, the layout is less regular.
 - Vertex group weights can shift after a large reduction. The panel tells you when to check them.
 - If you optimize the parts of a split model, small gaps can be left where they meet. The panel tells you.
 - Windows only for now, because the bundled solvers are built for Windows.

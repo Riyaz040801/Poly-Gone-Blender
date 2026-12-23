@@ -21,6 +21,7 @@ from ..core._mesh_utils import (
     collect_face_islands,
     count_bmesh_tris,
     ensure_single_user_mesh,
+    island_flat_area_ratio,
     face_area_epsilon,
     temporary_object_mode,
     weld_distance_epsilon,
@@ -38,6 +39,7 @@ from ..core.budget import (
 )
 from ..core.carry_over import plan_carry_over, write_mesh_with_carry_over
 from ..core.classify import ClassifyConfig, MeshZoneClassification, classify_bmesh
+from ..core.loop_reduce import merge_flat_sides, rate_faces, recover_quads, reduce_loops
 from ..core.occlusion import OcclusionConfig, OcclusionReport, cull_occluded_bmesh
 from ..core.remesh_hardsurface import HardSurfaceConfig, remesh_hardsurface_bmesh
 from ..core.repair import RepairConfig, RepairReport, repair_bmesh
@@ -88,9 +90,17 @@ _QUALITY_LEVEL_RATIOS: dict[str, float] = {
 }
 _VALID_QUALITY_LEVELS = frozenset(_QUALITY_LEVEL_RATIOS.keys())
 _MAX_KDTREE_REF_TRIS = 250_000
-_MIN_FLAT_REGION_RATIO = 0.01
 # QuadLoom refuses larger inputs. More input would not help: it lays out new faces anyway.
 _MAX_QUADLOOM_INPUT_TRIS = 120_000
+# Loop removal needs a readable layout, and a result close to what was asked.
+_MIN_LOOP_FACE_QUALITY = 0.8
+_MAX_LOOP_TARGET_FACTOR = 3.0
+# Clean Flat Faces keeps holes and bevels of machine parts as round as they were.
+# The limit is only raised when the result would stay far too heavy.
+_FLAT_GOAL_HARD_COST = 2e-4
+_MAX_LOOP_COST = 0.012
+_SMALL_LOOP_TRIS = 1500
+_MAX_LOOP_TRIS = 600_000
 # Easy to Edit keeps a boxy part's own sides when that gives mostly quads and few enough faces.
 _MIN_PANEL_QUAD_RATIO = 0.7
 _MAX_PANEL_TARGET_FACTOR = 1.5
@@ -1128,41 +1138,6 @@ def _build_bmesh_from_arrays(
     return bm
 
 
-def _island_flat_area_ratio(
-    island_faces: list[bmesh.types.BMFace],
-    angle_tol_rad: float = math.radians(2.0),
-) -> float:
-    """Return the share of the island's area that lies on real flat surfaces.
-
-    Faces are grown into regions that stay within ``angle_tol_rad`` of the region's first face.
-    A region counts as flat when it covers a visible share of the island, so many small faces
-    around holes and bevels cannot outvote a few large flat sides.
-    """
-    total = sum(f.calc_area() for f in island_faces)
-    if len(island_faces) <= 1 or total <= 0.0:
-        return 1.0
-    waiting = set(island_faces)
-    flat = 0.0
-    for seed in sorted(island_faces, key=lambda f: f.calc_area(), reverse=True):
-        if seed not in waiting:
-            continue
-        waiting.discard(seed)
-        normal = seed.normal
-        area = 0.0
-        stack = [seed]
-        while stack:
-            face = stack.pop()
-            area += face.calc_area()
-            for edge in face.edges:
-                for other in edge.link_faces:
-                    if other in waiting and other.normal.angle(normal, math.pi) <= angle_tol_rad:
-                        waiting.discard(other)
-                        stack.append(other)
-        if area >= total * _MIN_FLAT_REGION_RATIO:
-            flat += area
-    return flat / total
-
-
 def _make_temp_mesh_from_bmesh(
     bm: bmesh.types.BMesh,
     name: str,
@@ -1586,6 +1561,74 @@ def _merge_flat_faces(bm: bmesh.types.BMesh) -> None:
     )
 
 
+def _find_layout(bm: bmesh.types.BMesh) -> bmesh.types.BMesh | None:
+    """Return a copy of ``bm`` with its quads or flat sides restored, or None if it has no layout."""
+    if count_bmesh_tris(bm) > _MAX_LOOP_TRIS:
+        return None
+    for restore in (recover_quads, merge_flat_sides):
+        base_bm = bm.copy()
+        restore(base_bm)
+        if rate_faces(base_bm) >= _MIN_LOOP_FACE_QUALITY:
+            return base_bm
+        base_bm.free()
+    return None
+
+
+def _has_layout(mesh: bpy.types.Mesh) -> bool:
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        base_bm = _find_layout(bm)
+        if base_bm is not None:
+            base_bm.free()
+        return base_bm is not None
+    finally:
+        bm.free()
+
+
+def _solve_with_loops(
+    bm: bmesh.types.BMesh,
+    ref_bm: bmesh.types.BMesh,
+    cfg: OptimizePipelineConfig,
+    target_tris: int,
+    warnings: list[str],
+) -> bool:
+    """Follow the layout the model already has: remove whole edge loops and merge flat sides.
+
+    Works for models built from quads, their triangulated exports, and machine parts. Scans and
+    sculpts without a usable layout are left to the solvers that draw a new one.
+    """
+    source_tris = count_bmesh_tris(bm)
+    base_bm = _find_layout(bm)
+    if base_bm is None:
+        return False
+    try:
+        hard_cost = _FLAT_GOAL_HARD_COST if cfg.topology_goal.upper() == "KEEP_FLAT" else _MAX_LOOP_COST
+        budget = max(12, int(target_tris))
+        limit = max(budget * _MAX_LOOP_TARGET_FACTOR, _SMALL_LOOP_TRIS)
+        while True:
+            work_bm = base_bm.copy()
+            try:
+                reduce_loops(work_bm, budget, _MAX_LOOP_COST, hard_cost)
+                tris = count_bmesh_tris(work_bm)
+                if tris > min(limit, source_tris * 0.9):
+                    if tris > limit and hard_cost < _MAX_LOOP_COST:
+                        hard_cost = min(hard_cost * 8.0, _MAX_LOOP_COST)
+                        continue
+                    return False
+                if _check_candidate("Loops", ref_bm, work_bm, cfg, warnings):
+                    bm.clear()
+                    _append_bmesh(bm, work_bm)
+                    return True
+            finally:
+                work_bm.free()
+            if budget >= limit or tris < budget * 0.5:
+                return False  # More detail is not allowed, or would not change this result.
+            budget = round(budget * 1.5)
+    finally:
+        base_bm.free()
+
+
 def _solve_with_panels(
     bm: bmesh.types.BMesh,
     ref_bm: bmesh.types.BMesh,
@@ -1727,6 +1770,10 @@ def _run_organic_clean_quads_sync(
         bnd_before = sum(1 for e in ref_bm.edges if len(e.link_faces) == 1)
         diag = bmesh_bbox_diag(ref_bm)
 
+        # The whole model was tried before; a single part can still have a layout to follow.
+        is_part = count_bmesh_tris(bm) < cfg.source_tris * 0.9
+        if is_part and _solve_with_loops(bm, ref_bm, cfg, target_quads * 2, warnings):
+            return ("LOOPS", warnings)
         if is_dense and _solve_with_quadloom(bm, ref_bm, materials, cfg, target_quads, warnings):
             return ("QUADLOOM", warnings)
 
@@ -1776,7 +1823,7 @@ def _split_by_flatness(bm: bmesh.types.BMesh) -> tuple[set[int], set[int]]:
     flat: set[int] = set()
     rest: set[int] = set()
     for island in collect_face_islands(bm):
-        (flat if _island_flat_area_ratio(island) > 0.6 else rest).update(f.index for f in island)
+        (flat if island_flat_area_ratio(island) > 0.6 else rest).update(f.index for f in island)
     bm.faces.ensure_lookup_table()
     return (flat, rest)
 
@@ -1810,6 +1857,10 @@ def _run_hs_clean_quads_sync(
             rest_bm.free()
     ref_bm = bm.copy()
     try:
+        # The whole model was tried before; a single part can still have a layout to follow.
+        is_part = count_bmesh_tris(bm) < cfg.source_tris * 0.9
+        if is_part and _solve_with_loops(bm, ref_bm, cfg, target_quads * 2, warnings):
+            return ("LOOPS", warnings)
         if flat and _solve_with_panels(bm, ref_bm, cfg, target_quads * 2, warnings):
             return ("PLANAR_QUADS", warnings)
         if _solve_with_quadloom(bm, ref_bm, materials, cfg, target_quads, warnings):
@@ -1951,7 +2002,11 @@ class OptimizePipelineSession:
                     self._funnel_kind = "STANDARD"
             else:
                 self._funnel_kind = "STANDARD"
-        elif self.topology_goal == "CLEAN_QUADS" and self.cfg.coarse_to_fine_enabled:
+        elif (
+            self.topology_goal == "CLEAN_QUADS"
+            and self.cfg.coarse_to_fine_enabled
+            and not (self._is_dense and _has_layout(obj.data))  # Thinning it out would destroy the loops.
+        ):
             if mode == "HARD_SURFACE" and self.initial_tris > 120_000:
                 self._funnel_kind = "HS_DECIMATE"
                 self._coarse_funnel_used = True
@@ -2290,6 +2345,12 @@ class OptimizePipelineSession:
             self._measure_and_gate()
             return False
 
+        if _solve_with_loops(self._bm, self._pre_remesh_bm, self.cfg, self.safe_target, self._warnings):
+            self._engine_used = self.mode
+            self._backend_used = "LOOPS"
+            self._measure_and_gate()
+            return False
+
         if self.topology_goal == "KEEP_FLAT":
             self._engine_used = self.mode
             if self.mode == "HARD_SURFACE":
@@ -2309,7 +2370,7 @@ class OptimizePipelineSession:
                 curved_indices: set[int] = set()
                 curved_tris = 0
                 for isl in islands:
-                    ratio = _island_flat_area_ratio(isl)
+                    ratio = island_flat_area_ratio(isl)
                     if ratio > 0.6:
                         flat_indices.update(f.index for f in isl)
                     else:

@@ -264,3 +264,41 @@ def apply_bmesh_to_object(
             return result
         finally:
             bm.free()
+
+
+_MIN_FLAT_REGION_RATIO = 0.01
+
+
+def island_flat_area_ratio(
+    island_faces: list[bmesh.types.BMFace],
+    angle_tol_rad: float = math.radians(2.0),
+) -> float:
+    """Return the share of the island's area that lies on real flat surfaces.
+
+    Faces are grown into regions that stay within ``angle_tol_rad`` of the region's first face.
+    A region counts as flat when it covers a visible share of the island, so many small faces
+    around holes and bevels cannot outvote a few large flat sides.
+    """
+    total = sum(f.calc_area() for f in island_faces)
+    if len(island_faces) <= 1 or total <= 0.0:
+        return 1.0
+    waiting = set(island_faces)
+    flat = 0.0
+    for seed in sorted(island_faces, key=lambda f: f.calc_area(), reverse=True):
+        if seed not in waiting:
+            continue
+        waiting.discard(seed)
+        normal = seed.normal
+        area = 0.0
+        stack = [seed]
+        while stack:
+            face = stack.pop()
+            area += face.calc_area()
+            for edge in face.edges:
+                for other in edge.link_faces:
+                    if other in waiting and other.normal.angle(normal, math.pi) <= angle_tol_rad:
+                        waiting.discard(other)
+                        stack.append(other)
+        if area >= total * _MIN_FLAT_REGION_RATIO:
+            flat += area
+    return flat / total
