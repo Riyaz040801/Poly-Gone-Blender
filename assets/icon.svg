@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Poly Gone">
+  <polygon points="114.0,140.0 165.0,51.7 63.0,51.7" fill="#A9AFB8" stroke="#A9AFB8" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="114.0,140.0 63.0,51.7 12.0,140.0" fill="#8F959F" stroke="#8F959F" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="114.0,140.0 12.0,140.0 63.0,228.3" fill="#757B85" stroke="#757B85" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="114.0,140.0 63.0,228.3 165.0,228.3" fill="#5C626C" stroke="#5C626C" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="114.0,140.0 165.0,228.3 216.0,140.0" fill="#686E78" stroke="#686E78" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="129.6,131.0 180.6,131.0 155.1,86.8" fill="#A85F3C" stroke="#A85F3C" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="186.7,127.5 212.2,83.3 161.2,83.3" fill="#BC7350" stroke="#BC7350" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="168.1,73.3 219.1,73.3 193.6,29.2" fill="#D08C69" stroke="#D08C69" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="200.6,123.5 251.6,123.5 226.1,79.3" fill="#E3AC8E" stroke="#E3AC8E" stroke-width="1" stroke-linejoin="round"/>
+</svg>

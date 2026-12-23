@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo-light.svg" alt="Poly Gone" width="420">
+  </picture>
+</p>
+
 # Poly Gone (v0.2.0)
 
 Makes heavy 3D models lighter in Blender without breaking them. For **Blender 4.5 LTS and 5.x (Windows x64)**.

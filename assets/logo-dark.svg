@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1041 256" role="img" aria-label="Poly Gone">
+  <polygon points="114.0,140.0 165.0,51.7 63.0,51.7" fill="#A9AFB8" stroke="#A9AFB8" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="114.0,140.0 63.0,51.7 12.0,140.0" fill="#8F959F" stroke="#8F959F" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="114.0,140.0 12.0,140.0 63.0,228.3" fill="#757B85" stroke="#757B85" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="114.0,140.0 63.0,228.3 165.0,228.3" fill="#5C626C" stroke="#5C626C" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="114.0,140.0 165.0,228.3 216.0,140.0" fill="#686E78" stroke="#686E78" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="129.6,131.0 180.6,131.0 155.1,86.8" fill="#A85F3C" stroke="#A85F3C" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="186.7,127.5 212.2,83.3 161.2,83.3" fill="#BC7350" stroke="#BC7350" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="168.1,73.3 219.1,73.3 193.6,29.2" fill="#D08C69" stroke="#D08C69" stroke-width="1" stroke-linejoin="round"/>
+  <polygon points="200.6,123.5 251.6,123.5 226.1,79.3" fill="#E3AC8E" stroke="#E3AC8E" stroke-width="1" stroke-linejoin="round"/>
+  <g transform="translate(300 140) scale(1.15)" fill="none" stroke-width="13" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 0 a27 27 0 1 0 54 0 a27 27 0 1 0 -54 0Z" stroke="#F0EFED"/>
+    <path d="M0 -27 V57" stroke="#F0EFED"/>
+    <path d="M143.7 0.0 L128.8 -25.7 L99.2 -25.7 L84.3 -0.0 L99.1 25.7 L128.8 25.7Z" stroke="#F0EFED"/>
+    <path d="M174 -57 V27" stroke="#F0EFED"/>
+    <path d="M201 -27 L225 27" stroke="#F0EFED"/>
+    <path d="M249 -27 L217.0 57" stroke="#F0EFED"/>
+    <path d="M307 0 a27 27 0 1 0 54 0 a27 27 0 1 0 -54 0Z" stroke="#F0EFED"/>
+    <path d="M361 -27 V32 a27 24 0 0 1 -49 14" stroke="#F0EFED"/>
+    <path d="M435.9 -25.7 L406.1 -25.7 L391.3 -0.0 L406.1 25.7 L435.9 25.7 L450.7 0.0" stroke="#F0EFED"/>
+    <path d="M463.7 -11.6 L452.4 -31.1" stroke="#BC7350"/>
+    <path d="M494 -27 V27 M494 0 a24 27 0 0 1 48 0 V27" stroke="#F0EFED"/>
+    <path d="M573 1 H627 a27 27 0 1 0 -9 19" stroke="#F0EFED"/>
+  </g>
+</svg>
