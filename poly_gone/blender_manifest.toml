@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "poly_gone"
-version = "0.2.0"
+version = "0.2.1"
 name = "Poly Gone"
 tagline = "Feature-aware mesh optimizer, healer, and edge-flow remesher"
 maintainer = "Poly Gone Contributors"

@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-# Poly Gone (v0.2.0)
+# Poly Gone (v0.2.1)
 
 Makes heavy 3D models lighter in Blender without breaking them. For **Blender 4.5 LTS and 5.x (Windows x64)**.
 
